@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>আড্ডা সেতু — অচেনা মানুষের সঙ্গে আড্ডা</title>
+<meta name="description" content="বাংলাদেশের অচেনা মানুষের সঙ্গে নিরাপদে টেক্সট ও ভিডিও আড্ডা। ১৮+ দের জন্য।">
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  :root{--bg:#0b1f24;--card:#12303a;--teal:#14b8a6;--amber:#f59e0b;--text:#f0fdfa;--muted:#99c9c2;--danger:#ef4444}
+  body{font-family:"Hind Siliguri","Noto Sans Bengali",system-ui,sans-serif;background:radial-gradient(1000px 500px at 80% -10%,#155e63,var(--bg));color:var(--text);min-height:100vh}
+  header{display:flex;justify-content:space-between;align-items:center;padding:16px 20px;max-width:1100px;margin:auto}
+  .logo{font-size:26px;font-weight:800}.logo span{color:var(--amber)}
+  .online{background:var(--card);padding:6px 14px;border-radius:999px;color:var(--muted);font-size:14px}
+  .online b{color:var(--teal)}
+  main{max-width:1100px;margin:auto;padding:10px 20px 40px}
+  .hero{text-align:center;padding:26px 10px}
+  .hero h1{font-size:clamp(28px,5vw,44px);line-height:1.25}
+  .hero p{color:var(--muted);margin-top:10px}
+  .grid{display:grid;grid-template-columns:1fr 1.4fr;gap:18px}
+  @media(max-width:820px){.grid{grid-template-columns:1fr}}
+  .card{background:rgba(18,48,58,.9);border:1px solid #1e4a57;border-radius:20px;padding:20px}
+  .card h2{font-size:19px;margin-bottom:14px}
+  label{display:block;font-size:14px;color:var(--muted);margin:12px 0 5px}
+  input,select{width:100%;padding:11px 13px;border-radius:12px;border:1px solid #27606f;background:#0d2831;color:var(--text);font-size:16px}
+  .row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .avatars{display:flex;gap:8px;flex-wrap:wrap;margin-top:4px}
+  .avatars button{font-size:24px;background:#0d2831;border:2px solid transparent;border-radius:14px;padding:6px 10px;cursor:pointer}
+  .avatars button.sel{border-color:var(--amber)}
+  input[type=color]{height:46px;padding:4px;cursor:pointer}
+  .btn{width:100%;margin-top:18px;padding:14px;border:none;border-radius:14px;font-size:17px;font-weight:700;cursor:pointer;background:linear-gradient(90deg,var(--teal),#0ea5a4);color:#04211d}
+  .btn:disabled{opacity:.5;cursor:wait}
+  .btn.amber{background:linear-gradient(90deg,var(--amber),#f97316);color:#2a1500}
+  .err{color:#fca5a5;font-size:14px;margin-top:10px;min-height:18px}
+  .videos{position:relative;background:#000;border-radius:16px;overflow:hidden;aspect-ratio:4/3}
+  #remoteVideo{width:100%;height:100%;object-fit:cover}
+  #localVideo{position:absolute;right:12px;bottom:12px;width:28%;aspect-ratio:4/3;object-fit:cover;border-radius:12px;border:2px solid var(--teal)}
+  .placeholder{position:absolute;inset:0;display:flex;flex-direction:column;gap:8px;align-items:center;justify-content:center;color:var(--muted);text-align:center;padding:20px}
+  .partner{display:flex;align-items:center;gap:12px;margin:14px 0 4px}
+  .pavatar{width:48px;height:48px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:26px;background:var(--teal)}
+  .partner small{color:var(--muted);display:block}
+  #messages{height:170px;overflow-y:auto;background:#0d2831;border-radius:14px;padding:12px;margin-top:12px;display:flex;flex-direction:column;gap:8px}
+  .msg{max-width:80%;padding:8px 12px;border-radius:14px;line-height:1.45;word-break:break-word}
+  .msg.me{align-self:flex-end;background:var(--teal);color:#04211d}
+  .msg.them{align-self:flex-start;background:#1e4a57}
+  .msg.sys{align-self:center;color:var(--muted);font-size:13px;background:none}
+  .sendrow{display:flex;gap:8px;margin-top:10px}
+  .sendrow input{flex:1}
+  .sendrow button,.controls button{padding:11px 16px;border:none;border-radius:12px;font-weight:700;cursor:pointer;background:var(--amber);color:#2a1500}
+  .controls{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+  .controls button{background:#1e4a57;color:var(--text)}
+  .controls button.danger{background:#3f1d22;color:#fca5a5}
+  .status{color:var(--muted);font-size:14px;margin-top:10px;min-height:20px}
+  .safety{margin-top:18px}
+  .safety li{margin:8px 0 8px 20px;color:#cdeeea;line-height:1.6}
+  footer{text-align:center;color:var(--muted);padding:22px;font-size:14px}
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">আড্ডা<span>সেতু</span></div>
+  <div class="online">🟢 এখন অনলাইনে <b id="onlineCount">–</b> জন</div>
+</header>
+<main>
+  <section class="hero">
+    <h1>অচেনা মানুষের সঙ্গে<br>এক কাপ আড্ডা ☕</h1>
+    <p>প্রোফাইল বানাও, বোতাম চাপো — বাংলাদেশের কোথাও থেকে একজন অচেনা মানুষের সঙ্গে টেক্সট বা ভিডিও আড্ডা শুরু।</p>
+  </section>
+
+  <div class="grid">
+    <section class="card">
+      <h2>👤 তোমার প্রোফাইল</h2>
+      <label>নাম (ছদ্মনাম হলেও চলবে)</label>
+      <input id="name" maxlength="30" placeholder="যেমন: রাহাত">
+      <div class="row">
+        <div><label>বয়স (১৮+)</label><input id="age" type="number" min="18" max="99" placeholder="২১"></div>
+        <div><label>লিঙ্গ</label>
+          <select id="gender"><option value="male">ছেলে</option><option value="female">মেয়ে</option><option value="other">অন্যান্য</option></select>
+        </div>
+      </div>
+      <label>জেলা</label>
+      <input id="district" maxlength="40" placeholder="যেমন: ঢাকা">
+      <label>পছন্দের বিষয়</label>
+      <input id="interests" maxlength="120" placeholder="যেমন: ক্রিকেট, গান, ভ্রমণ">
+      <label>অ্যাভাটার বেছে নাও</label>
+      <div class="avatars" id="avatars"></div>
+      <label>প্রোফাইলের রং</label>
+      <input id="color" type="color" value="#14b8a6">
+      <button class="btn" id="startBtn">🎲 আড্ডা শুরু করো</button>
+      <div class="err" id="err"></div>
+    </section>
+
+    <section class="card">
+      <div class="videos">
+        <video id="remoteVideo" autoplay playsinline></video>
+        <video id="localVideo" autoplay playsinline muted></video>
+        <div class="placeholder" id="placeholder"><div style="font-size:44px">🌉</div><div>আড্ডা শুরু করলে এখানে সঙ্গীর ভিডিও আসবে</div></div>
+      </div>
+      <div class="partner" id="partnerBox" style="display:none">
+        <div class="pavatar" id="pAvatar">🙂</div>
+        <div><b id="pName"></b><small id="pMeta"></small></div>
+      </div>
+      <div id="messages"><div class="msg sys">এখানে চ্যাট হবে</div></div>
+      <div class="sendrow">
+        <input id="chatInput" maxlength="500" placeholder="মেসেজ লেখো…" disabled>
+        <button id="sendBtn" disabled>পাঠাও</button>
+      </div>
+      <div class="controls">
+        <button id="videoBtn">📹 ভিডিও চালু</button>
+        <button id="micBtn">🎙️ মাইক বন্ধ</button>
+        <button id="nextBtn" disabled>⏭️ পরের জন</button>
+        <button id="stopBtn" disabled>⏹️ থামো</button>
+        <button id="reportBtn" class="danger" disabled>🚩 রিপোর্ট</button>
+        <button id="blockBtn" class="danger" disabled>🚫 ব্লক</button>
+      </div>
+      <div class="status" id="status"></div>
+    </section>
+  </div>
+
+  <section class="card safety">
+    <h2>🛡️ নিরাপত্তার নিয়ম</h2>
+    <ul>
+      <li>শুধু ১৮ বছর বা তার বেশি বয়সীদের জন্য।</li>
+      <li>আসল নাম, ঠিকানা, ফোন নম্বর, বিকাশ নম্বর বা পাসওয়ার্ড কখনো দেবে না।</li>
+      <li>অশ্লীল আচরণ, হয়রানি বা টাকা চাওয়া সম্পূর্ণ নিষেধ — দেখলেই রিপোর্ট ও ব্লক করো।</li>
+      <li>ভিডিও চালু করা তোমার ইচ্ছা; অস্বস্তি লাগলে সঙ্গে সঙ্গে “পরের জন” বা “থামো” চাপো।</li>
+      <li>অচেনা মানুষের দেওয়া লিংকে চাপ দেবে না।</li>
+    </ul>
+  </section>
+</main>
+<footer>আড্ডা সেতু — সম্মান রেখে আড্ডা দাও 💚</footer>
+
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const socket = io();
+let avatar = '😀';
+const avatarList = ['😀','😎','🦊','🐼','🌸','⚽','🎸','🚀','🍵','🦁'];
+avatarList.forEach((a,i)=>{
+  const b=document.createElement('button'); b.textContent=a; if(i===0)b.classList.add('sel');
+  b.onclick=()=>{avatar=a;document.querySelectorAll('.avatars button').forEach(x=>x.classList.remove('sel'));b.classList.add('sel');};
+  $('avatars').appendChild(b);
+});
+
+let pc=null, localStream=null, matched=false, micOn=true, videoOn=false;
+const rtcConfig={iceServers:[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'}]};
+
+function setStatus(t){$('status').textContent=t;}
+function addMsg(text,cls){const d=document.createElement('div');d.className='msg '+cls;d.textContent=text;$('messages').appendChild(d);$('messages').scrollTop=1e9;}
+function setChatEnabled(on){['chatInput','sendBtn','nextBtn','stopBtn','reportBtn','blockBtn'].forEach(id=>$(id).disabled=!on);}
+
+async function ensureMedia(){
+  if(localStream) return true;
+  try{
+    localStream=await navigator.mediaDevices.getUserMedia({video:true,audio:true});
+    $('localVideo').srcObject=localStream; videoOn=true; $('videoBtn').textContent='📹 ভিডিও বন্ধ';
+    return true;
+  }catch(e){ setStatus('ক্যামেরা/মাইকের অনুমতি পাওয়া যায়নি — শুধু টেক্সট আড্ডা চলবে।'); return false; }
+}
+
+function newPeer(initiator){
+  closePeer();
+  pc=new RTCPeerConnection(rtcConfig);
+  if(localStream) localStream.getTracks().forEach(t=>pc.addTrack(t,localStream));
+  pc.ontrack=e=>{$('remoteVideo').srcObject=e.streams[0];$('placeholder').style.display='none';};
+  pc.onicecandidate=e=>{if(e.candidate)socket.emit('signal',{ice:e.candidate});};
+  if(initiator){
+    pc.createOffer().then(o=>pc.setLocalDescription(o)).then(()=>socket.emit('signal',{sdp:pc.localDescription}));
+  }
+}
+function closePeer(){if(pc){pc.close();pc=null;}$('remoteVideo').srcObject=null;$('placeholder').style.display='flex';}
+
+socket.on('online',n=>$('onlineCount').textContent=n);
+socket.on('join-error',m=>$('err').textContent=m);
+socket.on('waiting',()=>{matched=false;setChatEnabled(false);setStatus('⏳ সঙ্গী খুঁজছি… একটু অপেক্ষা করো');});
+socket.on('matched',async({profile,initiator})=>{
+  matched=true; setChatEnabled(true); $('startBtn').disabled=true;
+  $('partnerBox').style.display='flex';
+  $('pAvatar').textContent=profile.avatar; $('pAvatar').style.background=profile.color;
+  $('pName').textContent=profile.name+', '+profile.age;
+  const g={male:'ছেলে',female:'মেয়ে',other:'অন্যান্য'}[profile.gender];
+  $('pMeta').textContent=[g,profile.district,profile.interests].filter(Boolean).join(' • ');
+  $('messages').innerHTML=''; addMsg('সঙ্গী পাওয়া গেছে! সালাম দিয়ে শুরু করো 👋','sys');
+  setStatus('✅ আড্ডা চলছে');
+  if(videoOn) await ensureMedia();
+  newPeer(initiator);
+});
+socket.on('chat',t=>addMsg(t,'them'));
+socket.on('typing',()=>setStatus('✍️ সঙ্গী লিখছে…'));
+socket.on('partner-left',()=>{matched=false;setChatEnabled(false);closePeer();addMsg('সঙ্গী চলে গেছে।','sys');setStatus('“পরের জন” পেতে আবার আড্ডা শুরু করো');$('startBtn').disabled=false;});
+socket.on('reported',()=>setStatus('🚩 রিপোর্ট পাঠানো হয়েছে, ধন্যবাদ।'));
+socket.on('signal',async data=>{
+  if(!pc) newPeer(false);
+  try{
+    if(data.sdp){
+      await pc.setRemoteDescription(data.sdp);
+      if(data.sdp.type==='offer'){
+        if(videoOn) await ensureMedia(), localStream && localStream.getTracks().forEach(t=>{if(!pc.getSenders().find(s=>s.track===t))pc.addTrack(t,localStream);});
+        const ans=await pc.createAnswer(); await pc.setLocalDescription(ans);
+        socket.emit('signal',{sdp:pc.localDescription});
+      }
+    } else if(data.ice){ await pc.addIceCandidate(data.ice); }
+  }catch(e){console.warn(e);}
+});
+
+$('startBtn').onclick=()=>{
+  $('err').textContent='';
+  const profile={name:$('name').value.trim(),age:+$('age').value,gender:$('gender').value,
+    district:$('district').value.trim(),interests:$('interests').value.trim(),avatar,color:$('color').value};
+  if(!profile.name||!(profile.age>=18)){$('err').textContent='নাম দিন এবং বয়স ১৮ বা তার বেশি হতে হবে।';return;}
+  localStorage.setItem('adda-profile',JSON.stringify(profile));
+  socket.emit('join',profile);
+};
+try{const saved=JSON.parse(localStorage.getItem('adda-profile')||'null');
+  if(saved){$('name').value=saved.name||'';$('age').value=saved.age||'';$('gender').value=saved.gender||'male';
+  $('district').value=saved.district||'';$('interests').value=saved.interests||'';$('color').value=saved.color||'#14b8a6';}}catch(e){}
+
+function sendChat(){const t=$('chatInput').value.trim();if(!t||!matched)return;socket.emit('chat',t);addMsg(t,'me');$('chatInput').value='';}
+$('sendBtn').onclick=sendChat;
+$('chatInput').addEventListener('keydown',e=>{if(e.key==='Enter')sendChat();});
+let typingTimer;$('chatInput').addEventListener('input',()=>{clearTimeout(typingTimer);typingTimer=setTimeout(()=>socket.emit('typing'),300);});
+
+$('nextBtn').onclick=()=>{closePeer();socket.emit('next');};
+$('stopBtn').onclick=()=>{closePeer();socket.emit('stop');matched=false;setChatEnabled(false);$('startBtn').disabled=false;setStatus('আড্ডা থামানো হয়েছে।');};
+$('reportBtn').onclick=()=>{const r=prompt('কেন রিপোর্ট করছ? (ছোট করে লেখো)');if(r!==null)socket.emit('report',r);};
+$('blockBtn').onclick=()=>{closePeer();socket.emit('block');addMsg('সঙ্গীকে ব্লক করা হয়েছে। নতুন সঙ্গী খুঁজছি…','sys');};
+
+$('videoBtn').onclick=async()=>{
+  if(!videoOn){ if(await ensureMedia() && matched){ localStream.getTracks().forEach(t=>{if(pc&&!pc.getSenders().find(s=>s.track===t))pc.addTrack(t,localStream);});
+    if(pc){const o=await pc.createOffer();await pc.setLocalDescription(o);socket.emit('signal',{sdp:pc.localDescription});} } }
+  else{ videoOn=false; if(localStream)localStream.getVideoTracks().forEach(t=>t.enabled=false); $('videoBtn').textContent='📹 ভিডিও চালু'; }
+  if(videoOn && localStream) localStream.getVideoTracks().forEach(t=>t.enabled=true);
+};
+$('micBtn').onclick=()=>{micOn=!micOn;if(localStream)localStream.getAudioTracks().forEach(t=>t.enabled=micOn);$('micBtn').textContent=micOn?'🎙️ মাইক বন্ধ':'🔇 মাইক চালু';};
+</script>
+</body>
+</html>
