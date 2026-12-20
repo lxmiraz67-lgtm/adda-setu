@@ -1,0 +1,1 @@
+{"dependencies":{"express":"^4.19.2","socket.io":"^4.7.5"},"description":"Adda Setu - Bengali-friendly stranger text and video chat","engines":{"node":">=18"},"main":"server.js","name":"adda-setu-stranger-chat","scripts":{"start":"node server.js"},"version":"1.0.0"}

@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: adda-setu
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
