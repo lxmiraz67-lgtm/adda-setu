@@ -1,23 +1,624 @@
 const express = require('express');
 const http = require('http');
 const path = require('path');
+const crypto = require('crypto');
 const { Server } = require('socket.io');
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: '*' } });
+const io = new Server(server, { cors: { origin: '*' }, maxHttpBufferSize: 2e6 });
 const PORT = process.env.PORT || 3000;
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+if (!process.env.SESSION_SECRET) console.warn('SESSION_SECRET not set: sessions will reset on restart.');
 
+/* ================= Database =================
+   Postgres via DATABASE_URL (Supabase/Neon free tier works).
+   Without DATABASE_URL the site runs in guest mode: random chat works,
+   accounts/friends are disabled and the UI says "coming soon".
+   ADDA_MEMORY_DB=1 enables an in-memory store for local testing only. */
+const HAS_DB = !!process.env.DATABASE_URL;
+const MEMORY_DB = process.env.ADDA_MEMORY_DB === '1';
+const ACCOUNTS_ON = HAS_DB || MEMORY_DB;
+
+let pool = null;
+if (HAS_DB) {
+  const { Pool } = require('pg');
+  pool = new Pool({
+    connectionString: process.env.DATABASE_URL,
+    ssl: /localhost|127\.0\.0\.1/.test(process.env.DATABASE_URL) ? false : { rejectUnauthorized: false },
+    max: 5,
+  });
+  pool.on('error', (e) => console.error('DB pool error:', e.message));
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  phone TEXT UNIQUE,
+  password_hash TEXT,
+  google_id TEXT UNIQUE,
+  facebook_id TEXT UNIQUE,
+  email TEXT,
+  name TEXT NOT NULL DEFAULT '',
+  username TEXT UNIQUE,
+  age INT,
+  gender TEXT DEFAULT 'other',
+  country TEXT DEFAULT '',
+  district TEXT DEFAULT '',
+  interests TEXT DEFAULT '',
+  bio TEXT DEFAULT '',
+  avatar TEXT DEFAULT '🍵',
+  color TEXT DEFAULT '#2c4f85',
+  photo TEXT,
+  total_chat_seconds INT NOT NULL DEFAULT 0,
+  chats_count INT NOT NULL DEFAULT 0,
+  gifts_sent INT NOT NULL DEFAULT 0,
+  gifts_received INT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS total_chat_seconds INT NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS chats_count INT NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS gifts_sent INT NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS gifts_received INT NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS friendships (
+  id TEXT PRIMARY KEY,
+  requester_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  addressee_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  pair_key TEXT UNIQUE NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS blocks (
+  blocker_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  blocked_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ DEFAULT now(),
+  PRIMARY KEY (blocker_id, blocked_id)
+);
+CREATE TABLE IF NOT EXISTS reports (
+  id TEXT PRIMARY KEY,
+  from_id TEXT,
+  against_id TEXT,
+  reason TEXT DEFAULT '',
+  created_at TIMESTAMPTZ DEFAULT now()
+);`;
+
+let dbReady = Promise.resolve(false);
+if (pool) {
+  dbReady = pool.query(SCHEMA).then(() => { console.log('Database ready.'); return true; })
+    .catch((e) => { console.error('Database init failed:', e.message); return false; });
+}
+
+/* Store interface shared by Postgres and the in-memory test store. */
+const mem = { users: new Map(), friendships: new Map(), blocks: [], reports: [] };
+const pairKey = (a, b) => [a, b].sort().join(':');
+
+const store = {
+  async createUser(u) {
+    if (pool) {
+      const r = await pool.query(
+        `INSERT INTO users (id,phone,password_hash,google_id,facebook_id,email,name,username,age,gender,country,district,interests,bio,avatar,color,photo)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING *`,
+        [u.id, u.phone || null, u.password_hash || null, u.google_id || null, u.facebook_id || null, u.email || null,
+         u.name || '', u.username || null, u.age || null, u.gender || 'other', u.country || '', u.district || '',
+         u.interests || '', u.bio || '', u.avatar || '🍵', u.color || '#2c4f85', u.photo || null]);
+      return r.rows[0];
+    }
+    if (u.phone && [...mem.users.values()].some((x) => x.phone === u.phone)) throw Object.assign(new Error('dup'), { code: '23505', constraint: 'phone' });
+    if (u.username && [...mem.users.values()].some((x) => x.username === u.username)) throw Object.assign(new Error('dup'), { code: '23505', constraint: 'username' });
+    const row = { photo: null, bio: '', total_chat_seconds: 0, chats_count: 0, gifts_sent: 0, gifts_received: 0, ...u };
+    mem.users.set(u.id, row);
+    return row;
+  },
+  async userBy(field, value) {
+    if (!value) return null;
+    if (pool) {
+      const col = { id: 'id', phone: 'phone', username: 'username', google_id: 'google_id', facebook_id: 'facebook_id' }[field];
+      const r = await pool.query(`SELECT * FROM users WHERE ${col} = $1`, [value]);
+      return r.rows[0] || null;
+    }
+    return [...mem.users.values()].find((x) => x[field] === value) || null;
+  },
+  async updateUser(id, f) {
+    if (pool) {
+      const r = await pool.query(
+        `UPDATE users SET name=$2, username=$3, age=$4, gender=$5, country=$6, district=$7, interests=$8, bio=$9, avatar=$10, color=$11, photo=$12
+         WHERE id=$1 RETURNING *`,
+        [id, f.name, f.username, f.age, f.gender, f.country, f.district, f.interests, f.bio, f.avatar, f.color, f.photo]);
+      return r.rows[0];
+    }
+    if (f.username && [...mem.users.values()].some((x) => x.id !== id && x.username === f.username)) throw Object.assign(new Error('dup'), { code: '23505', constraint: 'username' });
+    const row = mem.users.get(id);
+    Object.assign(row, f);
+    return row;
+  },
+  async searchUsers(q, excludeId) {
+    if (pool) {
+      const r = await pool.query(
+        `SELECT * FROM users WHERE username ILIKE $1 AND id <> $2 ORDER BY username LIMIT 10`,
+        [q.replace(/[%_\\]/g, '') + '%', excludeId]);
+      return r.rows;
+    }
+    return [...mem.users.values()].filter((x) => x.id !== excludeId && x.username && x.username.startsWith(q)).slice(0, 10);
+  },
+  async friendshipBetween(a, b) {
+    if (pool) {
+      const r = await pool.query('SELECT * FROM friendships WHERE pair_key = $1', [pairKey(a, b)]);
+      return r.rows[0] || null;
+    }
+    return [...mem.friendships.values()].find((f) => f.pair_key === pairKey(a, b)) || null;
+  },
+  async createFriendship(requester, addressee) {
+    const f = { id: crypto.randomUUID(), requester_id: requester, addressee_id: addressee, pair_key: pairKey(requester, addressee), status: 'pending' };
+    if (pool) {
+      const r = await pool.query(
+        'INSERT INTO friendships (id,requester_id,addressee_id,pair_key,status) VALUES ($1,$2,$3,$4,$5) RETURNING *',
+        [f.id, f.requester_id, f.addressee_id, f.pair_key, f.status]);
+      return r.rows[0];
+    }
+    mem.friendships.set(f.id, f);
+    return f;
+  },
+  async friendshipById(id) {
+    if (pool) {
+      const r = await pool.query('SELECT * FROM friendships WHERE id = $1', [id]);
+      return r.rows[0] || null;
+    }
+    return mem.friendships.get(id) || null;
+  },
+  async setFriendshipStatus(id, status) {
+    if (pool) await pool.query('UPDATE friendships SET status = $2 WHERE id = $1', [id, status]);
+    else { const f = mem.friendships.get(id); if (f) f.status = status; }
+  },
+  async deleteFriendship(id) {
+    if (pool) await pool.query('DELETE FROM friendships WHERE id = $1', [id]);
+    else mem.friendships.delete(id);
+  },
+  async friendshipsOf(userId) {
+    if (pool) {
+      const r = await pool.query('SELECT * FROM friendships WHERE requester_id = $1 OR addressee_id = $1', [userId]);
+      return r.rows;
+    }
+    return [...mem.friendships.values()].filter((f) => f.requester_id === userId || f.addressee_id === userId);
+  },
+  async addBlock(blocker, blocked) {
+    if (pool) await pool.query('INSERT INTO blocks (blocker_id,blocked_id) VALUES ($1,$2) ON CONFLICT DO NOTHING', [blocker, blocked]);
+    else if (!mem.blocks.some((b) => b.blocker_id === blocker && b.blocked_id === blocked)) mem.blocks.push({ blocker_id: blocker, blocked_id: blocked });
+    const f = await store.friendshipBetween(blocker, blocked);
+    if (f) await store.deleteFriendship(f.id);
+  },
+  async blockedIds(userId) {
+    if (pool) {
+      const r = await pool.query('SELECT blocked_id FROM blocks WHERE blocker_id = $1 UNION SELECT blocker_id FROM blocks WHERE blocked_id = $1', [userId]);
+      return r.rows.map((x) => x.blocked_id);
+    }
+    return mem.blocks.filter((b) => b.blocker_id === userId).map((b) => b.blocked_id)
+      .concat(mem.blocks.filter((b) => b.blocked_id === userId).map((b) => b.blocker_id));
+  },
+  async addStats(userId, d) {
+    if (!userId) return;
+    if (pool) await pool.query(
+      `UPDATE users SET total_chat_seconds = total_chat_seconds + $2, chats_count = chats_count + $3,
+       gifts_sent = gifts_sent + $4, gifts_received = gifts_received + $5 WHERE id = $1`,
+      [userId, d.seconds || 0, d.chats || 0, d.giftsSent || 0, d.giftsReceived || 0]);
+    else { const u = mem.users.get(userId); if (u) {
+      u.total_chat_seconds = (u.total_chat_seconds || 0) + (d.seconds || 0);
+      u.chats_count = (u.chats_count || 0) + (d.chats || 0);
+      u.gifts_sent = (u.gifts_sent || 0) + (d.giftsSent || 0);
+      u.gifts_received = (u.gifts_received || 0) + (d.giftsReceived || 0);
+    } }
+  },
+  async leaderboard(limit = 20) {
+    if (pool) {
+      const r = await pool.query('SELECT * FROM users ORDER BY total_chat_seconds DESC, chats_count DESC LIMIT $1', [limit]);
+      return r.rows;
+    }
+    return [...mem.users.values()].sort((a, b) => (b.total_chat_seconds || 0) - (a.total_chat_seconds || 0)).slice(0, limit);
+  },
+  async addReport(fromId, againstId, reason) {
+    if (pool) await pool.query('INSERT INTO reports (id,from_id,against_id,reason) VALUES ($1,$2,$3,$4)',
+      [crypto.randomUUID(), fromId, againstId, reason]);
+    else mem.reports.push({ from_id: fromId, against_id: againstId, reason });
+  },
+};
+
+/* ================= Auth helpers ================= */
+const b64url = (buf) => Buffer.from(buf).toString('base64url');
+function signSession(userId) {
+  const payload = b64url(JSON.stringify({ uid: userId, exp: Date.now() + 30 * 24 * 3600 * 1000 }));
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  return payload + '.' + sig;
+}
+function verifySession(token) {
+  if (!token || typeof token !== 'string') return null;
+  const [payload, sig] = token.split('.');
+  if (!payload || !sig) return null;
+  const expect = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  if (sig.length !== expect.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expect))) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString());
+    return data.exp > Date.now() ? data.uid : null;
+  } catch { return null; }
+}
+function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+function setSessionCookie(req, res, userId) {
+  const secure = req.headers['x-forwarded-proto'] === 'https' || req.protocol === 'https';
+  res.setHeader('Set-Cookie',
+    `adda_session=${signSession(userId)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${30 * 24 * 3600}${secure ? '; Secure' : ''}`);
+}
+function hashPassword(pw) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(pw, salt, 64).toString('hex');
+  return `scrypt$${salt}$${hash}`;
+}
+function checkPassword(pw, stored) {
+  if (!stored || !stored.startsWith('scrypt$')) return false;
+  const [, salt, hash] = stored.split('$');
+  const calc = crypto.scryptSync(pw, salt, 64);
+  return crypto.timingSafeEqual(calc, Buffer.from(hash, 'hex'));
+}
+
+/* Rate limit: login/signup attempts per IP+identifier */
+const attempts = new Map();
+function rateLimited(key) {
+  const now = Date.now();
+  const list = (attempts.get(key) || []).filter((t) => now - t < 15 * 60 * 1000);
+  list.push(now);
+  attempts.set(key, list);
+  return list.length > 12;
+}
+
+/* ================= Validation / public shape ================= */
+const cleanStr = (v, max) => String(v || '').trim().slice(0, max);
+function validPhoto(p) {
+  if (p === null || p === undefined || p === '') return null;
+  if (typeof p !== 'string') return undefined;
+  // Browser-resized JPEG data URL only, ~120KB max.
+  if (!/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(p) || p.length > 170000) return undefined;
+  return p;
+}
+function cleanAccountProfile(body, existing = {}) {
+  const name = cleanStr(body.name ?? existing.name, 30);
+  const username = cleanStr(body.username ?? existing.username, 20).toLowerCase();
+  const age = parseInt(body.age ?? existing.age, 10);
+  const photo = body.photo !== undefined ? validPhoto(body.photo) : (existing.photo || null);
+  if (photo === undefined) return { error: 'photo' };
+  if (!name) return { error: 'name' };
+  if (!/^[a-z0-9_]{3,20}$/.test(username)) return { error: 'username' };
+  if (!Number.isFinite(age) || age < 18 || age > 99) return { error: 'age' };
+  return {
+    name, username, age,
+    gender: ['male', 'female', 'other'].includes(body.gender ?? existing.gender) ? (body.gender ?? existing.gender) : 'other',
+    country: cleanStr(body.country ?? existing.country, 40),
+    district: cleanStr(body.district ?? existing.district, 40),
+    interests: cleanStr(body.interests ?? existing.interests, 120),
+    bio: cleanStr(body.bio ?? existing.bio, 160),
+    avatar: cleanStr(body.avatar ?? existing.avatar, 4) || '🍵',
+    color: /^#[0-9a-fA-F]{6}$/.test((body.color ?? existing.color) || '') ? (body.color ?? existing.color) : '#2c4f85',
+    photo,
+  };
+}
+/* Never expose phone/email/password to other users. */
+function levelOf(u) {
+  const points = Math.floor((u.total_chat_seconds || 0) / 60) + (u.chats_count || 0) * 2 + (u.gifts_received || 0) * 3;
+  const thresholds = [0, 10, 30, 70, 140, 250, 420, 650, 950, 1400];
+  let level = 1;
+  thresholds.forEach((th, i) => { if (points >= th) level = i + 1; });
+  const next = thresholds[level] ?? null;
+  return { level, points, nextPoints: next };
+}
+function publicUser(u, extra = {}) {
+  if (!u) return null;
+  return {
+    id: u.id, name: u.name, username: u.username, age: u.age, gender: u.gender,
+    country: u.country, district: u.district, interests: u.interests, bio: u.bio || '',
+    avatar: u.avatar, color: u.color, photo: u.photo || null,
+    ...levelOf(u),
+    stats: {
+      chatSeconds: u.total_chat_seconds || 0, chats: u.chats_count || 0,
+      giftsSent: u.gifts_sent || 0, giftsReceived: u.gifts_received || 0,
+    },
+    ...extra,
+  };
+}
+const normalizePhone = (v) => {
+  const p = String(v || '').replace(/[\s()-]/g, '');
+  return /^\+?\d{7,15}$/.test(p) ? p : null;
+};
+
+/* ================= HTTP API ================= */
+app.use(express.json({ limit: '300kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
-app.use(express.static(__dirname));
-app.get('/health', (req, res) => res.json({ ok: true, online: io.engine.clientsCount }));
+app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
+app.get('/health', (req, res) => res.json({ ok: true, online: io.engine.clientsCount, accounts: ACCOUNTS_ON }));
 
+const GOOGLE_ON = !!(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET);
+const FACEBOOK_ON = !!(process.env.FACEBOOK_APP_ID && process.env.FACEBOOK_APP_SECRET);
+app.get('/api/config', (req, res) => res.json({ accounts: ACCOUNTS_ON, google: GOOGLE_ON && ACCOUNTS_ON, facebook: FACEBOOK_ON && ACCOUNTS_ON }));
+
+function requireAccounts(req, res, next) {
+  if (!ACCOUNTS_ON) return res.status(503).json({ error: 'coming-soon' });
+  next();
+}
+function requireCsrf(req, res, next) {
+  if (req.method !== 'GET' && req.headers['x-adda-request'] !== '1') return res.status(403).json({ error: 'csrf' });
+  next();
+}
+async function currentUser(req) {
+  if (!ACCOUNTS_ON) return null;
+  const uid = verifySession(parseCookies(req).adda_session);
+  if (!uid) return null;
+  return store.userBy('id', uid).catch(() => null);
+}
+async function requireUser(req, res, next) {
+  const u = await currentUser(req);
+  if (!u) return res.status(401).json({ error: 'login' });
+  req.user = u;
+  next();
+}
+const api = express.Router();
+api.use(requireAccounts, requireCsrf);
+app.use('/api', api);
+
+api.get('/me', async (req, res) => {
+  const u = await currentUser(req);
+  res.json({ user: u ? publicUser(u) : null });
+});
+
+api.post('/auth/signup', async (req, res) => {
+  const phone = normalizePhone(req.body.phone);
+  const password = String(req.body.password || '');
+  if (rateLimited('signup:' + req.ip)) return res.status(429).json({ error: 'rate' });
+  if (!phone) return res.status(400).json({ error: 'phone' });
+  if (password.length < 6) return res.status(400).json({ error: 'password' });
+  const profile = cleanAccountProfile(req.body);
+  if (profile.error) return res.status(400).json({ error: profile.error });
+  try {
+    const user = await store.createUser({
+      id: crypto.randomUUID(), phone, password_hash: hashPassword(password), ...profile,
+    });
+    setSessionCookie(req, res, user.id);
+    res.json({ user: publicUser(user) });
+  } catch (e) {
+    if (e.code === '23505') return res.status(409).json({ error: String(e.constraint || e.message).includes('username') ? 'username-taken' : 'phone-taken' });
+    console.error(e); res.status(500).json({ error: 'server' });
+  }
+});
+
+api.post('/auth/login', async (req, res) => {
+  const phone = normalizePhone(req.body.phone);
+  if (rateLimited('login:' + req.ip + ':' + (phone || ''))) return res.status(429).json({ error: 'rate' });
+  const user = phone ? await store.userBy('phone', phone).catch(() => null) : null;
+  if (!user || !checkPassword(String(req.body.password || ''), user.password_hash)) {
+    return res.status(401).json({ error: 'credentials' });
+  }
+  setSessionCookie(req, res, user.id);
+  res.json({ user: publicUser(user) });
+});
+
+api.post('/auth/logout', (req, res) => {
+  res.setHeader('Set-Cookie', 'adda_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+  res.json({ ok: true });
+});
+
+api.put('/profile', requireUser, async (req, res) => {
+  const profile = cleanAccountProfile(req.body, req.user);
+  if (profile.error) return res.status(400).json({ error: profile.error });
+  try {
+    const user = await store.updateUser(req.user.id, profile);
+    res.json({ user: publicUser(user) });
+  } catch (e) {
+    if (e.code === '23505') return res.status(409).json({ error: 'username-taken' });
+    console.error(e); res.status(500).json({ error: 'server' });
+  }
+});
+
+/* ---- Friends ---- */
+const onlineUsers = new Map(); // userId -> Set<socketId>
+const isOnline = (uid) => onlineUsers.has(uid) && onlineUsers.get(uid).size > 0;
+
+api.get('/users/search', requireUser, async (req, res) => {
+  const q = cleanStr(req.query.q, 20).toLowerCase().replace(/^@/, '');
+  if (q.length < 2) return res.json({ users: [] });
+  const rows = await store.searchUsers(q, req.user.id);
+  const blocked = new Set(await store.blockedIds(req.user.id));
+  const mine = await store.friendshipsOf(req.user.id);
+  const rel = new Map(mine.map((f) => [f.requester_id === req.user.id ? f.addressee_id : f.requester_id, f]));
+  res.json({
+    users: rows.filter((u) => !blocked.has(u.id)).map((u) => {
+      const f = rel.get(u.id);
+      return publicUser(u, {
+        online: isOnline(u.id),
+        relation: !f ? 'none' : f.status === 'accepted' ? 'friend' : f.requester_id === req.user.id ? 'outgoing' : 'incoming',
+        friendshipId: f ? f.id : null,
+      });
+    }),
+  });
+});
+
+api.get('/leaderboard', async (req, res) => {
+  const rows = await store.leaderboard(20);
+  res.json({ users: rows.map((u) => publicUser(u, { online: isOnline(u.id) })) });
+});
+
+api.get('/friends', requireUser, async (req, res) => {
+  const rows = await store.friendshipsOf(req.user.id);
+  const out = { friends: [], incoming: [], outgoing: [] };
+  for (const f of rows) {
+    const otherId = f.requester_id === req.user.id ? f.addressee_id : f.requester_id;
+    const other = await store.userBy('id', otherId);
+    if (!other) continue;
+    const item = publicUser(other, { online: isOnline(otherId), friendshipId: f.id });
+    if (f.status === 'accepted') out.friends.push(item);
+    else if (f.addressee_id === req.user.id) out.incoming.push(item);
+    else out.outgoing.push(item);
+  }
+  out.friends.sort((a, b) => (b.online - a.online) || a.name.localeCompare(b.name));
+  res.json(out);
+});
+
+api.post('/friends/request', requireUser, async (req, res) => {
+  let target = null;
+  if (req.body.userId) target = await store.userBy('id', cleanStr(req.body.userId, 60));
+  else if (req.body.username) target = await store.userBy('username', cleanStr(req.body.username, 20).toLowerCase().replace(/^@/, ''));
+  if (!target) return res.status(404).json({ error: 'not-found' });
+  if (target.id === req.user.id) return res.status(400).json({ error: 'self' });
+  const blocked = new Set(await store.blockedIds(req.user.id));
+  if (blocked.has(target.id)) return res.status(403).json({ error: 'blocked' });
+  const existing = await store.friendshipBetween(req.user.id, target.id);
+  if (existing) {
+    if (existing.status === 'accepted') return res.json({ status: 'friend' });
+    if (existing.addressee_id === req.user.id) { // they asked first: accept
+      await store.setFriendshipStatus(existing.id, 'accepted');
+      notifyUser(target.id, 'friend-accepted', publicUser(req.user));
+      return res.json({ status: 'friend' });
+    }
+    return res.json({ status: 'outgoing' });
+  }
+  const f = await store.createFriendship(req.user.id, target.id);
+  notifyUser(target.id, 'friend-request', publicUser(req.user, { friendshipId: f.id }));
+  res.json({ status: 'outgoing', friendshipId: f.id });
+});
+
+api.post('/friends/:id/accept', requireUser, async (req, res) => {
+  const f = await store.friendshipById(req.params.id);
+  if (!f || f.addressee_id !== req.user.id) return res.status(404).json({ error: 'not-found' });
+  await store.setFriendshipStatus(f.id, 'accepted');
+  notifyUser(f.requester_id, 'friend-accepted', publicUser(req.user));
+  res.json({ ok: true });
+});
+
+api.delete('/friends/:id', requireUser, async (req, res) => {
+  const f = await store.friendshipById(req.params.id);
+  if (!f || (f.requester_id !== req.user.id && f.addressee_id !== req.user.id)) return res.status(404).json({ error: 'not-found' });
+  await store.deleteFriendship(f.id);
+  res.json({ ok: true });
+});
+
+api.post('/block', requireUser, async (req, res) => {
+  const target = await store.userBy('id', cleanStr(req.body.userId, 60));
+  if (!target || target.id === req.user.id) return res.status(404).json({ error: 'not-found' });
+  await store.addBlock(req.user.id, target.id);
+  res.json({ ok: true });
+});
+
+/* ---- OAuth (Google / Facebook): active only when env keys are set ---- */
+function oauthState(req, res) {
+  const state = crypto.randomBytes(16).toString('hex');
+  const secure = req.headers['x-forwarded-proto'] === 'https';
+  res.setHeader('Set-Cookie', `adda_oauth_state=${state}; Path=/auth; HttpOnly; SameSite=Lax; Max-Age=600${secure ? '; Secure' : ''}`);
+  return state;
+}
+function checkState(req) {
+  const s = parseCookies(req).adda_oauth_state;
+  return s && req.query.state && s === req.query.state;
+}
+const baseUrl = (req) => `${req.headers['x-forwarded-proto'] || req.protocol}://${req.headers.host}`;
+async function uniqueUsername(base) {
+  let name = String(base || 'adda').toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 16) || 'adda';
+  if (name.length < 3) name += '_user';
+  let candidate = name;
+  for (let i = 0; i < 50; i++) {
+    if (!(await store.userBy('username', candidate))) return candidate;
+    candidate = (name + Math.floor(Math.random() * 9000 + 100)).slice(0, 20);
+  }
+  return candidate;
+}
+async function oauthLogin(req, res, provider, profile) {
+  const field = provider === 'google' ? 'google_id' : 'facebook_id';
+  let user = await store.userBy(field, profile.id);
+  if (!user) {
+    user = await store.createUser({
+      id: crypto.randomUUID(), [field]: profile.id, email: profile.email || null,
+      name: cleanStr(profile.name, 30) || 'Adda বন্ধু',
+      username: await uniqueUsername((profile.email || profile.name || 'adda').split('@')[0]),
+      age: null, avatar: '🍵', color: '#2c4f85',
+    });
+  }
+  setSessionCookie(req, res, user.id);
+  res.redirect('/?signedin=1');
+}
+
+app.get('/auth/google', requireAccounts, (req, res) => {
+  if (!GOOGLE_ON) return res.redirect('/?auth=soon');
+  const params = new URLSearchParams({
+    client_id: process.env.GOOGLE_CLIENT_ID,
+    redirect_uri: baseUrl(req) + '/auth/google/callback',
+    response_type: 'code', scope: 'openid email profile', state: oauthState(req, res),
+  });
+  res.redirect('https://accounts.google.com/o/oauth2/v2/auth?' + params);
+});
+app.get('/auth/google/callback', requireAccounts, async (req, res) => {
+  try {
+    if (!GOOGLE_ON || !checkState(req) || !req.query.code) return res.redirect('/?auth=error');
+    const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        code: req.query.code, client_id: process.env.GOOGLE_CLIENT_ID,
+        client_secret: process.env.GOOGLE_CLIENT_SECRET,
+        redirect_uri: baseUrl(req) + '/auth/google/callback', grant_type: 'authorization_code',
+      }),
+    });
+    const token = await tokenRes.json();
+    if (!token.access_token) return res.redirect('/?auth=error');
+    const info = await (await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+      headers: { Authorization: 'Bearer ' + token.access_token },
+    })).json();
+    if (!info.sub) return res.redirect('/?auth=error');
+    await oauthLogin(req, res, 'google', { id: info.sub, name: info.name, email: info.email });
+  } catch (e) { console.error('Google OAuth:', e.message); res.redirect('/?auth=error'); }
+});
+
+app.get('/auth/facebook', requireAccounts, (req, res) => {
+  if (!FACEBOOK_ON) return res.redirect('/?auth=soon');
+  const params = new URLSearchParams({
+    client_id: process.env.FACEBOOK_APP_ID,
+    redirect_uri: baseUrl(req) + '/auth/facebook/callback',
+    response_type: 'code', scope: 'public_profile,email', state: oauthState(req, res),
+  });
+  res.redirect('https://www.facebook.com/v19.0/dialog/oauth?' + params);
+});
+app.get('/auth/facebook/callback', requireAccounts, async (req, res) => {
+  try {
+    if (!FACEBOOK_ON || !checkState(req) || !req.query.code) return res.redirect('/?auth=error');
+    const params = new URLSearchParams({
+      client_id: process.env.FACEBOOK_APP_ID, client_secret: process.env.FACEBOOK_APP_SECRET,
+      redirect_uri: baseUrl(req) + '/auth/facebook/callback', code: req.query.code,
+    });
+    const token = await (await fetch('https://graph.facebook.com/v19.0/oauth/access_token?' + params)).json();
+    if (!token.access_token) return res.redirect('/?auth=error');
+    const info = await (await fetch('https://graph.facebook.com/me?fields=id,name,email&access_token=' + encodeURIComponent(token.access_token))).json();
+    if (!info.id) return res.redirect('/?auth=error');
+    await oauthLogin(req, res, 'facebook', { id: info.id, name: info.name, email: info.email });
+  } catch (e) { console.error('Facebook OAuth:', e.message); res.redirect('/?auth=error'); }
+});
+
+/* ================= Matching / chat ================= */
 // In-memory state only: resets on restart, single instance only.
-const queue = [];            // socket ids waiting for a match
+const queue = [];            // { id, since } waiting for a match
+const matchTimers = new Map();
 const partner = new Map();   // socket id -> partner socket id
+const pairSince = new Map(); // socket id -> match start ms
 const profiles = new Map();  // socket id -> profile
 const blocked = new Map();   // socket id -> Set of blocked session ids
-const reports = [];          // {from, against, reason, at}
+const reports = [];
+const GROUP_ROOMS = ['general', 'music', 'cinema', 'sports', 'study', 'fun'];
+const groupRooms = new Map(GROUP_ROOMS.map((r) => [r, new Map()])); // room -> socketId -> profile
+const GROUP_MAX = 8;
+function groupMembers(room) {
+  return [...groupRooms.get(room).entries()].map(([id, profile]) => ({ id, profile }));
+}
+function groupCounts() {
+  const out = {};
+  for (const [room, members] of groupRooms) out[room] = members.size;
+  return out;
+}
 
 function cleanProfile(p) {
   if (!p || typeof p !== 'object') return null;
@@ -25,57 +626,177 @@ function cleanProfile(p) {
   const age = parseInt(p.age, 10);
   if (!name || !Number.isFinite(age) || age < 18 || age > 99) return null;
   return {
-    name,
-    age,
+    name, age,
+    category: ['general', 'music', 'cinema', 'sports', 'study', 'fun', 'travel'].includes(p.category) ? p.category : 'general',
+    mood: ['happy', 'calm', 'excited', 'bored', 'sad', 'any'].includes(p.mood) ? p.mood : 'any',
+    country: String(p.country || 'বাংলাদেশ').trim().slice(0, 40) || 'বাংলাদেশ',
+    locPref: ['all', 'country', 'city'].includes(p.locPref) ? p.locPref : 'all',
     gender: ['male', 'female', 'other'].includes(p.gender) ? p.gender : 'other',
     district: String(p.district || '').trim().slice(0, 40),
     interests: String(p.interests || '').trim().slice(0, 120),
     avatar: String(p.avatar || '🙂').slice(0, 4),
     color: /^#[0-9a-fA-F]{6}$/.test(p.color || '') ? p.color : '#0e7490',
+    bio: String(p.bio || '').trim().slice(0, 160),
+    photo: validPhoto(p.photo) || null,
+    userId: null, username: null,
   };
 }
 
 function leaveQueue(id) {
-  const i = queue.indexOf(id);
+  const i = queue.findIndex((q) => q.id === id);
   if (i !== -1) queue.splice(i, 1);
+  const t = matchTimers.get(id);
+  if (t) { clearTimeout(t); matchTimers.delete(id); }
 }
-
 function endPair(id, notify = true) {
   const other = partner.get(id);
   if (other) {
     partner.delete(id);
     partner.delete(other);
+    const since = pairSince.get(id);
+    pairSince.delete(id); pairSince.delete(other);
+    if (since && ACCOUNTS_ON) {
+      const seconds = Math.floor((Date.now() - since) / 1000);
+      if (seconds >= 5) {
+        const a = io.sockets.sockets.get(id), b = io.sockets.sockets.get(other);
+        if (a && a.data.userId) store.addStats(a.data.userId, { seconds }).catch(() => {});
+        if (b && b.data.userId) store.addStats(b.data.userId, { seconds }).catch(() => {});
+      }
+    }
     if (notify) io.to(other).emit('partner-left');
   }
   leaveQueue(id);
 }
-
-function tryMatch(socket) {
-  // Remove stale entries
+const norm = (v) => String(v || '').trim().toLowerCase();
+function matchScore(a, b) {
+  let score = 0;
+  if (a.category === b.category) score += 4;
+  if (a.mood && b.mood && a.mood !== 'any' && a.mood === b.mood) score += 4;
+  const sameCountry = norm(a.country) === norm(b.country);
+  const sameCity = sameCountry && norm(a.district) && norm(a.district) === norm(b.district);
+  if (sameCity) score += 3;
+  else if (sameCountry) score += 2;
+  return { score, sameCountry, sameCity, sameCategory: a.category === b.category, sameMood: !a.mood || !b.mood || a.mood === 'any' || b.mood === 'any' || a.mood === b.mood };
+}
+function prefOk(p, m) {
+  if (p.locPref === 'city') return m.sameCity;
+  if (p.locPref === 'country') return m.sameCountry;
+  return true;
+}
+function tryMatch(socket, allowAny = false) {
   for (let i = queue.length - 1; i >= 0; i--) {
-    if (!io.sockets.sockets.has(queue[i]) || queue[i] === socket.id) queue.splice(i, 1);
+    if (!io.sockets.sockets.has(queue[i].id) || queue[i].id === socket.id) queue.splice(i, 1);
   }
+  const me = profiles.get(socket.id);
   const myBlocked = blocked.get(socket.id) || new Set();
-  const idx = queue.findIndex((id) => !myBlocked.has(id) && !(blocked.get(id) || new Set()).has(socket.id));
-  if (idx === -1) {
-    if (!queue.includes(socket.id)) queue.push(socket.id);
+  const myBlockedAccounts = socket.data.blockedAccounts || new Set();
+  const candidates = queue.filter((q) => {
+    if (myBlocked.has(q.id) || (blocked.get(q.id) || new Set()).has(socket.id)) return false;
+    const otherSocket = io.sockets.sockets.get(q.id);
+    const otherUid = otherSocket && otherSocket.data.userId;
+    if (otherUid && myBlockedAccounts.has(otherUid)) return false;
+    if (socket.data.userId && otherSocket && (otherSocket.data.blockedAccounts || new Set()).has(socket.data.userId)) return false;
+    return true;
+  });
+  let best = null;
+  for (const q of candidates) {
+    const other = profiles.get(q.id);
+    if (!other) continue;
+    const m = matchScore(me, other);
+    const waited = Date.now() - q.since;
+    const good = m.sameCategory && m.sameMood && prefOk(me, m) && prefOk(other, m);
+    if (!good && !allowAny && waited < 6000) continue;
+    if (!best || m.score > best.m.score) best = { q, m };
+  }
+  if (!best) {
+    if (!queue.some((q) => q.id === socket.id)) {
+      queue.push({ id: socket.id, since: Date.now() });
+      const t = setTimeout(() => {
+        matchTimers.delete(socket.id);
+        if (queue.some((q) => q.id === socket.id) && !partner.has(socket.id)) tryMatch(socket, true);
+      }, 6000);
+      matchTimers.set(socket.id, t);
+    }
     socket.emit('waiting');
     return;
   }
-  const otherId = queue.splice(idx, 1)[0];
+  const otherId = best.q.id;
+  leaveQueue(otherId);
+  leaveQueue(socket.id);
   partner.set(socket.id, otherId);
   partner.set(otherId, socket.id);
-  // The one who was waiting creates the WebRTC offer.
+  pairSince.set(socket.id, Date.now());
+  pairSince.set(otherId, Date.now());
+  if (ACCOUNTS_ON) {
+    if (socket.data.userId) store.addStats(socket.data.userId, { chats: 1 }).catch(() => {});
+    const os = io.sockets.sockets.get(otherId);
+    if (os && os.data.userId) store.addStats(os.data.userId, { chats: 1 }).catch(() => {});
+  }
   io.to(otherId).emit('matched', { profile: profiles.get(socket.id), initiator: true });
   socket.emit('matched', { profile: profiles.get(otherId), initiator: false });
 }
 
-io.on('connection', (socket) => {
+function leaveGroup(socket) {
+  const room = socket.data.groupRoom;
+  if (!room) return;
+  socket.data.groupRoom = null;
+  groupRooms.get(room).delete(socket.id);
+  socket.leave('group:' + room);
+  io.to('group:' + room).emit('group-member-left', { id: socket.id });
+  io.emit('group-counts', groupCounts());
+}
+function notifyUser(userId, event, data) {
+  const set = onlineUsers.get(userId);
+  if (set) for (const sid of set) io.to(sid).emit(event, data);
+}
+async function notifyPresence(userId, online) {
+  if (!ACCOUNTS_ON) return;
+  try {
+    const rows = await store.friendshipsOf(userId);
+    for (const f of rows) {
+      if (f.status !== 'accepted') continue;
+      const other = f.requester_id === userId ? f.addressee_id : f.requester_id;
+      notifyUser(other, 'friend-presence', { userId, online });
+    }
+  } catch (e) { /* presence is best-effort */ }
+}
+
+io.on('connection', async (socket) => {
   socket.emit('online', io.engine.clientsCount);
   socket.broadcast.emit('online', io.engine.clientsCount);
+  socket.data.userId = null;
+  socket.data.blockedAccounts = new Set();
+  if (ACCOUNTS_ON) {
+    const uid = verifySession(parseCookies(socket.request).adda_session);
+    if (uid) {
+      const user = await store.userBy('id', uid).catch(() => null);
+      if (user) {
+        socket.data.userId = user.id;
+        socket.data.account = user;
+        if (!onlineUsers.has(user.id)) onlineUsers.set(user.id, new Set());
+        const wasOffline = onlineUsers.get(user.id).size === 0;
+        onlineUsers.get(user.id).add(socket.id);
+        socket.data.blockedAccounts = new Set(await store.blockedIds(user.id).catch(() => []));
+        if (wasOffline) notifyPresence(user.id, true);
+      }
+    }
+  }
 
-  socket.on('join', (raw) => {
-    const profile = cleanProfile(raw);
+  socket.on('join', async (raw) => {
+    let profile = cleanProfile(raw);
+    // Signed-in users: identity comes from the account, not the client.
+    if (socket.data.userId) {
+      const user = await store.userBy('id', socket.data.userId).catch(() => null);
+      if (user && user.age >= 18) {
+        profile = cleanProfile({
+          ...raw, name: user.name, age: user.age, gender: user.gender,
+          country: user.country || (raw && raw.country), district: user.district,
+          interests: user.interests, avatar: user.avatar, color: user.color,
+          bio: user.bio, photo: user.photo,
+        });
+        if (profile) { profile.userId = user.id; profile.username = user.username; profile.level = levelOf(user).level; }
+      }
+    }
     if (!profile) return socket.emit('join-error', 'নাম দিন এবং বয়স ১৮ বা তার বেশি হতে হবে।');
     profiles.set(socket.id, profile);
     endPair(socket.id);
@@ -87,51 +808,124 @@ io.on('connection', (socket) => {
     endPair(socket.id);
     tryMatch(socket);
   });
-
   socket.on('stop', () => endPair(socket.id));
-
   socket.on('chat', (text) => {
     const other = partner.get(socket.id);
     const msg = String(text || '').trim().slice(0, 500);
     if (other && msg) io.to(other).emit('chat', msg);
   });
-
+  socket.on('gift', (gift) => {
+    const other = partner.get(socket.id);
+    const allowed = ['tea', 'flower', 'heart', 'star', 'cake', 'rocket'];
+    if (!other || !allowed.includes(gift)) return;
+    io.to(other).emit('gift', gift);
+    if (ACCOUNTS_ON) {
+      if (socket.data.userId) store.addStats(socket.data.userId, { giftsSent: 1 }).catch(() => {});
+      const os = io.sockets.sockets.get(other);
+      if (os && os.data.userId) store.addStats(os.data.userId, { giftsReceived: 1 }).catch(() => {});
+    }
+  });
   socket.on('typing', () => {
     const other = partner.get(socket.id);
     if (other) io.to(other).emit('typing');
   });
-
-  // WebRTC signaling relay (offer / answer / ICE candidates)
   socket.on('signal', (data) => {
     const other = partner.get(socket.id);
     if (other && data && typeof data === 'object') io.to(other).emit('signal', data);
   });
-
-  socket.on('report', (reason) => {
+  socket.on('chat-image', (data) => {
+    const other = partner.get(socket.id);
+    if (!other || typeof data !== 'string') return;
+    if (!/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(data) || data.length > 700000) return;
+    io.to(other).emit('chat-image', data);
+  });
+  socket.on('group-counts', () => socket.emit('group-counts', groupCounts()));
+  socket.on('group-join', async (raw) => {
+    const room = raw && GROUP_ROOMS.includes(raw.room) ? raw.room : null;
+    if (!room) return socket.emit('group-error', 'room');
+    let profile = cleanProfile(raw.profile || raw);
+    if (socket.data.userId) {
+      const user = await store.userBy('id', socket.data.userId).catch(() => null);
+      if (user && user.age >= 18) {
+        profile = cleanProfile({ ...(raw.profile || {}), name: user.name, age: user.age, gender: user.gender,
+          country: user.country, district: user.district, interests: user.interests,
+          avatar: user.avatar, color: user.color, bio: user.bio, photo: user.photo });
+        if (profile) { profile.userId = user.id; profile.username = user.username; profile.level = levelOf(user).level; }
+      }
+    }
+    if (!profile) return socket.emit('group-error', 'profile');
+    // leave any previous room / pair
+    leaveGroup(socket);
+    endPair(socket.id);
+    const members = groupRooms.get(room);
+    if (members.size >= GROUP_MAX) return socket.emit('group-error', 'full');
+    socket.data.groupRoom = room;
+    socket.join('group:' + room);
+    const existing = groupMembers(room);
+    members.set(socket.id, profile);
+    socket.emit('group-joined', { room, members: existing, me: profile });
+    socket.to('group:' + room).emit('group-member-joined', { id: socket.id, profile });
+    io.emit('group-counts', groupCounts());
+  });
+  socket.on('group-chat', (text) => {
+    const room = socket.data.groupRoom;
+    const msg = String(text || '').trim().slice(0, 500);
+    if (!room || !msg) return;
+    socket.to('group:' + room).emit('group-chat', { id: socket.id, text: msg });
+  });
+  socket.on('group-image', (data) => {
+    const room = socket.data.groupRoom;
+    if (!room || typeof data !== 'string') return;
+    if (!/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(data) || data.length > 700000) return;
+    socket.to('group:' + room).emit('group-image', { id: socket.id, image: data });
+  });
+  socket.on('group-signal', ({ to, data } = {}) => {
+    const room = socket.data.groupRoom;
+    if (!room || !to || !groupRooms.get(room).has(to)) return;
+    io.to(to).emit('group-signal', { from: socket.id, data });
+  });
+  socket.on('group-leave', () => leaveGroup(socket));
+  socket.on('report', async (reason) => {
     const other = partner.get(socket.id);
     if (other) {
-      reports.push({ from: socket.id, against: other, reason: String(reason || '').slice(0, 200), at: new Date().toISOString() });
-      console.log('Report:', reports[reports.length - 1]);
+      const entry = { from: socket.id, against: other, reason: String(reason || '').slice(0, 200), at: new Date().toISOString() };
+      reports.push(entry);
+      console.log('Report:', entry);
+      if (ACCOUNTS_ON) {
+        const otherSocket = io.sockets.sockets.get(other);
+        store.addReport(socket.data.userId, otherSocket ? otherSocket.data.userId : null, entry.reason).catch(() => {});
+      }
     }
     socket.emit('reported');
   });
-
-  socket.on('block', () => {
+  socket.on('block', async () => {
     const other = partner.get(socket.id);
     if (other) {
       if (!blocked.has(socket.id)) blocked.set(socket.id, new Set());
       blocked.get(socket.id).add(other);
+      const otherSocket = io.sockets.sockets.get(other);
+      if (ACCOUNTS_ON && socket.data.userId && otherSocket && otherSocket.data.userId) {
+        socket.data.blockedAccounts.add(otherSocket.data.userId);
+        store.addBlock(socket.data.userId, otherSocket.data.userId).catch(() => {});
+      }
     }
     endPair(socket.id);
     if (profiles.has(socket.id)) tryMatch(socket);
   });
-
   socket.on('disconnect', () => {
+    leaveGroup(socket);
     endPair(socket.id);
     profiles.delete(socket.id);
     blocked.delete(socket.id);
+    if (socket.data.userId) {
+      const set = onlineUsers.get(socket.data.userId);
+      if (set) {
+        set.delete(socket.id);
+        if (set.size === 0) { onlineUsers.delete(socket.data.userId); notifyPresence(socket.data.userId, false); }
+      }
+    }
     socket.broadcast.emit('online', io.engine.clientsCount);
   });
 });
 
-server.listen(PORT, () => console.log(`Adda Setu running on port ${PORT}`));
+dbReady.finally(() => server.listen(PORT, () => console.log(`Adda Setu running on port ${PORT} (accounts: ${ACCOUNTS_ON ? 'on' : 'guest mode'})`)));
