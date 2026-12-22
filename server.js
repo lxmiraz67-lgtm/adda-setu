@@ -342,6 +342,40 @@ const GOOGLE_ON = !!(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_S
 const FACEBOOK_ON = !!(process.env.FACEBOOK_APP_ID && process.env.FACEBOOK_APP_SECRET);
 app.get('/api/config', (req, res) => res.json({ accounts: ACCOUNTS_ON, google: GOOGLE_ON && ACCOUNTS_ON, facebook: FACEBOOK_ON && ACCOUNTS_ON }));
 
+/* ICE servers for WebRTC. STUN alone fails when both phones are behind strict
+   NAT (common on mobile data) -> partner video stays black. TURN relay fixes it.
+   Default: free Open Relay Project static-auth (public documented secret,
+   time-limited HMAC credentials generated here). Override with own TURN via
+   env TURN_URLS (comma separated) + TURN_USERNAME + TURN_CREDENTIAL, or set
+   TURN_SECRET for a different static-auth secret. */
+app.get('/api/ice-servers', (req, res) => {
+  const iceServers = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun.relay.metered.ca:80' },
+  ];
+  if (process.env.TURN_USERNAME && process.env.TURN_CREDENTIAL) {
+    const urls = (process.env.TURN_URLS || 'turn:global.relay.metered.ca:80,turn:global.relay.metered.ca:443,turns:global.relay.metered.ca:443?transport=tcp')
+      .split(',').map(u => u.trim()).filter(Boolean);
+    iceServers.push({ urls, username: process.env.TURN_USERNAME, credential: process.env.TURN_CREDENTIAL });
+  } else {
+    const expiry = Math.floor(Date.now() / 1000) + 12 * 3600;
+    const username = expiry + ':addasetu';
+    const credential = crypto.createHmac('sha1', process.env.TURN_SECRET || 'openrelayprojectsecret')
+      .update(username).digest('base64');
+    iceServers.push({
+      urls: [
+        'turn:staticauth.openrelay.metered.ca:80',
+        'turn:staticauth.openrelay.metered.ca:443',
+        'turns:staticauth.openrelay.metered.ca:443?transport=tcp',
+      ],
+      username, credential,
+    });
+  }
+  res.set('Cache-Control', 'no-store');
+  res.json({ iceServers });
+});
+
 function requireAccounts(req, res, next) {
   if (!ACCOUNTS_ON) return res.status(503).json({ error: 'coming-soon' });
   next();
