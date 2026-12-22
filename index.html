@@ -1566,7 +1566,7 @@
   .controls .ctl-labeled.off{color:#475569;background:linear-gradient(180deg,#f1f5f9,#cbd5e1);
     box-shadow:0 5px 0 #94a3b8,0 12px 24px rgba(71,85,105,.35),inset 0 2.5px 0 #fff,inset 0 -6px 10px rgba(71,85,105,.25)}
   @media (max-height:700px){.home-ctl{min-width:104px;height:48px;font-size:14px;padding:0 16px}.ctl-svg{width:23px;height:23px}}
-  /* hero: visible ~7s, empty ~7s, space reserved (no layout jump) */
+  /* hero: visible ~5s, empty ~7s, space reserved (no layout jump) */
   .clay-scene{transition:opacity 1.4s ease,transform 1.4s ease}
   .clay-scene.hero-hidden{opacity:0;transform:translateY(14px) scale(.96);pointer-events:none}
   @media (prefers-reduced-motion:reduce){.clay-scene{transition:none}.clay-scene.hero-hidden{opacity:1;transform:none}}
@@ -2420,19 +2420,22 @@ $('camToggleBtn').onclick=async()=>{
   paintControls();
 };
 
-/* hero image cycle: show ~7s, empty ~7s (space stays, no crowding) */
+/* hero image cycle: show ~5s, empty ~7s (space stays, no crowding) */
 (function(){
   const hero=document.querySelector('.clay-scene');
   if(!hero) return;
   if(window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches) return;
   let shown=true;
-  setInterval(()=>{
-    if(document.hidden) return;
-    const home=$('screen-home');
-    if(home && home.classList.contains('hidden')) return;
-    shown=!shown;
-    hero.classList.toggle('hero-hidden',!shown);
-  },7000);
+  (function cycle(){
+    setTimeout(()=>{
+      const home=$('screen-home');
+      if(!document.hidden && !(home && home.classList.contains('hidden'))){
+        shown=!shown;
+        hero.classList.toggle('hero-hidden',!shown);
+      }
+      cycle();
+    }, shown?5000:7000);
+  })();
 })();
 
 /* daily topic pill cycle: show ~6s, empty ~6s, fade/slide back (space stays) */
