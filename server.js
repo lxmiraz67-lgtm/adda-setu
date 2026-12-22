@@ -336,6 +336,8 @@ const normalizePhone = (v) => {
 app.use(express.json({ limit: '300kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
+app.get('/robots.txt', (req, res) => res.type('text/plain').send('User-agent: *\nAllow: /\nSitemap: https://adda-setu.onrender.com/sitemap.xml\n'));
+app.get('/sitemap.xml', (req, res) => res.type('application/xml').send('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://adda-setu.onrender.com/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url></urlset>'));
 app.get('/health', (req, res) => res.json({ ok: true, online: io.engine.clientsCount, accounts: ACCOUNTS_ON }));
 
 const GOOGLE_ON = !!(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET);
