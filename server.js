@@ -6,7 +6,9 @@ const { Server } = require('socket.io');
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: '*' }, maxHttpBufferSize: 2e6 });
+const io = new Server(server, { cors: { origin: '*' }, maxHttpBufferSize: 2e6,
+  /* reconnect-fix-v2: restore socket id/data after a network blip */
+  connectionStateRecovery: { maxDisconnectionDuration: 60000 } });
 const PORT = process.env.PORT || 3000;
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 if (!process.env.SESSION_SECRET) console.warn('SESSION_SECRET not set: sessions will reset on restart.');
@@ -369,6 +371,8 @@ app.get('/api/ice-servers', (req, res) => {
       urls: [
         'turn:staticauth.openrelay.metered.ca:80',
         'turn:staticauth.openrelay.metered.ca:443',
+        'turn:staticauth.openrelay.metered.ca:443?transport=tcp',
+        'turn:staticauth.openrelay.metered.ca:80?transport=tcp',
         'turns:staticauth.openrelay.metered.ca:443?transport=tcp',
       ],
       username, credential,
@@ -643,6 +647,7 @@ const partner = new Map();   // socket id -> partner socket id
 const pairSince = new Map(); // socket id -> match start ms
 const profiles = new Map();  // socket id -> profile
 const blocked = new Map();   // socket id -> Set of blocked session ids
+const disconnectTimers = new Map(); // socket id -> grace timer (reconnect window)
 const reports = [];
 const GROUP_ROOMS = ['general', 'music', 'cinema', 'sports', 'study', 'fun'];
 const groupRooms = new Map(GROUP_ROOMS.map((r) => [r, new Map()])); // room -> socketId -> profile
@@ -721,12 +726,13 @@ function prefOk(p, m) {
 }
 function tryMatch(socket, allowAny = false) {
   for (let i = queue.length - 1; i >= 0; i--) {
-    if (!io.sockets.sockets.has(queue[i].id) || queue[i].id === socket.id) queue.splice(i, 1);
+    if ((!io.sockets.sockets.has(queue[i].id) && !disconnectTimers.has(queue[i].id)) || queue[i].id === socket.id) queue.splice(i, 1);
   }
   const me = profiles.get(socket.id);
   const myBlocked = blocked.get(socket.id) || new Set();
   const myBlockedAccounts = socket.data.blockedAccounts || new Set();
   const candidates = queue.filter((q) => {
+    if (disconnectTimers.has(q.id)) return false;
     if (myBlocked.has(q.id) || (blocked.get(q.id) || new Set()).has(socket.id)) return false;
     const otherSocket = io.sockets.sockets.get(q.id);
     const otherUid = otherSocket && otherSocket.data.userId;
@@ -798,6 +804,9 @@ async function notifyPresence(userId, online) {
 }
 
 io.on('connection', async (socket) => {
+  const grace = disconnectTimers.get(socket.id);
+  if (grace) { clearTimeout(grace); disconnectTimers.delete(socket.id); }
+  socket.emit('session', { recovered: !!socket.recovered });
   socket.emit('online', io.engine.clientsCount);
   socket.broadcast.emit('online', io.engine.clientsCount);
   socket.data.userId = null;
@@ -834,6 +843,18 @@ io.on('connection', async (socket) => {
       }
     }
     if (!profile) return socket.emit('join-error', 'নাম দিন এবং বয়স ১৮ বা তার বেশি হতে হবে।');
+    /* Same person back on a fresh socket while their old pair is in the
+       reconnect grace window: release the old pair so both can re-match. */
+    for (const heldId of [...disconnectTimers.keys()]) {
+      const held = profiles.get(heldId);
+      if (heldId !== socket.id && held && held.name === profile.name && held.age === profile.age) {
+        clearTimeout(disconnectTimers.get(heldId));
+        disconnectTimers.delete(heldId);
+        endPair(heldId);
+        profiles.delete(heldId);
+        blocked.delete(heldId);
+      }
+    }
     profiles.set(socket.id, profile);
     endPair(socket.id);
     tryMatch(socket);
@@ -949,18 +970,29 @@ io.on('connection', async (socket) => {
     if (profiles.has(socket.id)) tryMatch(socket);
   });
   socket.on('disconnect', () => {
-    leaveGroup(socket);
-    endPair(socket.id);
-    profiles.delete(socket.id);
-    blocked.delete(socket.id);
-    if (socket.data.userId) {
-      const set = onlineUsers.get(socket.data.userId);
-      if (set) {
-        set.delete(socket.id);
-        if (set.size === 0) { onlineUsers.delete(socket.data.userId); notifyPresence(socket.data.userId, false); }
-      }
-    }
     socket.broadcast.emit('online', io.engine.clientsCount);
+    /* Grace window: a phone network blip should not kill the pair. If the
+       socket recovers (same id) within 20s, pair/profile stay intact and the
+       clients renegotiate video. Otherwise clean up and notify partner. */
+    const other = partner.get(socket.id);
+    if (other) io.to(other).emit('partner-reconnecting');
+    const timer = setTimeout(() => {
+      disconnectTimers.delete(socket.id);
+      if (io.sockets.sockets.has(socket.id)) return;
+      leaveGroup(socket);
+      endPair(socket.id);
+      profiles.delete(socket.id);
+      blocked.delete(socket.id);
+      if (socket.data.userId) {
+        const set = onlineUsers.get(socket.data.userId);
+        if (set) {
+          set.delete(socket.id);
+          if (set.size === 0) { onlineUsers.delete(socket.data.userId); notifyPresence(socket.data.userId, false); }
+        }
+      }
+    }, 20000);
+    if (timer.unref) timer.unref();
+    disconnectTimers.set(socket.id, timer);
   });
 });
 
