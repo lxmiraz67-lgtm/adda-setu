@@ -66,6 +66,12 @@ CREATE TABLE IF NOT EXISTS users (
   streak_last_date TEXT,
   bonus_points INT NOT NULL DEFAULT 0,
   referred_by TEXT,
+  cover TEXT,
+  today_chat_seconds INT NOT NULL DEFAULT 0,
+  today_chat_date TEXT,
+  level_bonus INT NOT NULL DEFAULT 0,
+  level_bonus_date TEXT,
+  owner_grant_done INT NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ DEFAULT now()
 );
 ALTER TABLE users ADD COLUMN IF NOT EXISTS total_chat_seconds INT NOT NULL DEFAULT 0;
@@ -76,6 +82,12 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS streak_count INT NOT NULL DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS streak_last_date TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS bonus_points INT NOT NULL DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS cover TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS today_chat_seconds INT NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS today_chat_date TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS level_bonus INT NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS level_bonus_date TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS owner_grant_done INT NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS friendships (
   id TEXT PRIMARY KEY,
   requester_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -101,7 +113,11 @@ CREATE TABLE IF NOT EXISTS reports (
 let dbReady = Promise.resolve(false);
 let dbOk = !pool;
 if (pool) {
-  dbReady = pool.query(SCHEMA).then(() => { dbOk = true; console.log('Database ready.'); return true; })
+  dbReady = pool.query(SCHEMA)
+    .then(() => pool.query(
+      `UPDATE users SET level_bonus = level_bonus + 50, bonus_points = bonus_points + 1000, owner_grant_done = 1
+       WHERE lower(username) = 'tammzy1' AND owner_grant_done = 0`))
+    .then(() => { dbOk = true; console.log('Database ready.'); return true; })
     .catch((e) => { dbOk = false; console.error('Database init failed:', e.message); return false; });
 }
 
@@ -114,6 +130,12 @@ const pairKey = (a, b) => [a, b].sort().join(':');
    database username (case-insensitive). The client can never claim it. */
 const OWNER_USERNAME = 'tammzy1';
 const isOwnerUser = (u) => !!u && String(u.username || '').trim().toLowerCase() === OWNER_USERNAME;
+
+/* ===== Profile cover (preset তালিকা) =====
+   Only these values are ever stored; anything else is rejected.
+   Owner default is the gold premium cover until he picks another. */
+const COVERS = ['pink', 'blue', 'green', 'gold', 'red', 'dark'];
+const coverOf = (u) => (u && COVERS.includes(u.cover)) ? u.cover : (isOwnerUser(u) ? 'gold' : 'pink');
 
 /* ===== আড্ডার আগুন (daily streak) =====
    A day counts only when a match really starts. Dates are Asia/Dhaka
@@ -151,16 +173,17 @@ const store = {
   async createUser(u) {
     if (pool) {
       const r = await pool.query(
-        `INSERT INTO users (id,phone,password_hash,google_id,facebook_id,email,name,username,age,gender,country,district,interests,bio,avatar,color,photo)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING *`,
+        `INSERT INTO users (id,phone,password_hash,google_id,facebook_id,email,name,username,age,gender,country,district,interests,bio,avatar,color,photo,cover)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING *`,
         [u.id, u.phone || null, u.password_hash || null, u.google_id || null, u.facebook_id || null, u.email || null,
          u.name || '', u.username || null, u.age || null, u.gender || 'other', u.country || '', u.district || '',
-         u.interests || '', u.bio || '', u.avatar || '🍵', u.color || '#2c4f85', u.photo || null]);
+         u.interests || '', u.bio || '', u.avatar || '🍵', u.color || '#2c4f85', u.photo || null,
+         COVERS.includes(u.cover) ? u.cover : null]);
       return r.rows[0];
     }
     if (u.phone && [...mem.users.values()].some((x) => x.phone === u.phone)) throw Object.assign(new Error('dup'), { code: '23505', constraint: 'phone' });
     if (u.username && [...mem.users.values()].some((x) => x.username === u.username)) throw Object.assign(new Error('dup'), { code: '23505', constraint: 'username' });
-    const row = { photo: null, bio: '', total_chat_seconds: 0, chats_count: 0, gifts_sent: 0, gifts_received: 0, streak_count: 0, streak_last_date: null, bonus_points: 0, referred_by: null, ...u };
+    const row = { photo: null, bio: '', total_chat_seconds: 0, chats_count: 0, gifts_sent: 0, gifts_received: 0, streak_count: 0, streak_last_date: null, bonus_points: 0, referred_by: null, cover: null, today_chat_seconds: 0, today_chat_date: null, level_bonus: 0, level_bonus_date: null, owner_grant_done: 0, ...u };
     mem.users.set(u.id, row);
     return row;
   },
@@ -176,9 +199,10 @@ const store = {
   async updateUser(id, f) {
     if (pool) {
       const r = await pool.query(
-        `UPDATE users SET name=$2, username=$3, age=$4, gender=$5, country=$6, district=$7, interests=$8, bio=$9, avatar=$10, color=$11, photo=$12
+        `UPDATE users SET name=$2, username=$3, age=$4, gender=$5, country=$6, district=$7, interests=$8, bio=$9, avatar=$10, color=$11, photo=$12, cover=$13
          WHERE id=$1 RETURNING *`,
-        [id, f.name, f.username, f.age, f.gender, f.country, f.district, f.interests, f.bio, f.avatar, f.color, f.photo]);
+        [id, f.name, f.username, f.age, f.gender, f.country, f.district, f.interests, f.bio, f.avatar, f.color, f.photo,
+         COVERS.includes(f.cover) ? f.cover : null]);
       return r.rows[0];
     }
     if (f.username && [...mem.users.values()].some((x) => x.id !== id && x.username === f.username)) throw Object.assign(new Error('dup'), { code: '23505', constraint: 'username' });
@@ -263,12 +287,20 @@ const store = {
   },
   async addStats(userId, d) {
     if (!userId) return;
+    const today = dhakaDateStr();
     if (pool) await pool.query(
       `UPDATE users SET total_chat_seconds = total_chat_seconds + $2, chats_count = chats_count + $3,
-       gifts_sent = gifts_sent + $4, gifts_received = gifts_received + $5 WHERE id = $1`,
-      [userId, d.seconds || 0, d.chats || 0, d.giftsSent || 0, d.giftsReceived || 0]);
+       gifts_sent = gifts_sent + $4, gifts_received = gifts_received + $5,
+       today_chat_seconds = CASE WHEN today_chat_date = $6 THEN today_chat_seconds + $2 ELSE $2 END,
+       today_chat_date = $6
+       WHERE id = $1`,
+      [userId, d.seconds || 0, d.chats || 0, d.giftsSent || 0, d.giftsReceived || 0, today]);
     else { const u = mem.users.get(userId); if (u) {
       u.total_chat_seconds = (u.total_chat_seconds || 0) + (d.seconds || 0);
+      if (d.seconds) {
+        u.today_chat_seconds = u.today_chat_date === today ? (u.today_chat_seconds || 0) + d.seconds : d.seconds;
+        u.today_chat_date = today;
+      }
       u.chats_count = (u.chats_count || 0) + (d.chats || 0);
       u.gifts_sent = (u.gifts_sent || 0) + (d.giftsSent || 0);
       u.gifts_received = (u.gifts_received || 0) + (d.giftsReceived || 0);
@@ -298,6 +330,50 @@ const store = {
     u.streak_count = next.count;
     u.streak_last_date = next.lastDate;
     return { streak: next.count, streakToday: true };
+  },
+  /* One-time owner grant: +50 level, +1000 points, exactly once ever.
+     The owner_grant_done flag is flipped in the same atomic UPDATE, so
+     restarts, logins and repeated calls can never grant it twice. */
+  async grantOwnerOnce(userId) {
+    if (!userId) return null;
+    if (pool) {
+      const r = await pool.query(
+        `UPDATE users SET level_bonus = level_bonus + 50, bonus_points = bonus_points + 1000,
+           owner_grant_done = 1
+         WHERE id = $1 AND lower(username) = $2 AND owner_grant_done = 0
+         RETURNING *`,
+        [userId, OWNER_USERNAME]);
+      return r.rows[0] || null;
+    }
+    const u = mem.users.get(userId);
+    if (!u || !isOwnerUser(u) || u.owner_grant_done) return null;
+    u.level_bonus = (u.level_bonus || 0) + 50;
+    u.bonus_points = (u.bonus_points || 0) + 1000;
+    u.owner_grant_done = 1;
+    return u;
+  },
+  /* Owner daily bonus: first real adda of the day (Asia/Dhaka) gives
+     level +1 and +100 points, once a day, owner account only. Atomic
+     date guard, so a second match the same day earns nothing. */
+  async touchOwnerDaily(userId) {
+    if (!userId) return null;
+    const today = dhakaDateStr();
+    if (pool) {
+      const r = await pool.query(
+        `UPDATE users SET level_bonus = level_bonus + 1, bonus_points = bonus_points + 100,
+           level_bonus_date = $2
+         WHERE id = $1 AND lower(username) = $3
+           AND (level_bonus_date IS NULL OR level_bonus_date <> $2)
+         RETURNING *`,
+        [userId, today, OWNER_USERNAME]);
+      return r.rows[0] || null;
+    }
+    const u = mem.users.get(userId);
+    if (!u || !isOwnerUser(u) || u.level_bonus_date === today) return null;
+    u.level_bonus = (u.level_bonus || 0) + 1;
+    u.bonus_points = (u.bonus_points || 0) + 100;
+    u.level_bonus_date = today;
+    return u;
   },
   async leaderboard(limit = 20) {
     if (pool) {
@@ -420,6 +496,8 @@ function cleanAccountProfile(body, existing = {}) {
   const age = parseInt(body.age ?? existing.age, 10);
   const photo = body.photo !== undefined ? validPhoto(body.photo) : (existing.photo || null);
   if (photo === undefined) return { error: 'photo' };
+  /* Cover: only preset names; a made-up value is rejected outright. */
+  if (body.cover !== undefined && body.cover !== null && !COVERS.includes(body.cover)) return { error: 'cover' };
   if (!name) return { error: 'name' };
   if (!/^[a-z0-9_]{3,20}$/.test(username)) return { error: 'username' };
   if (!Number.isFinite(age) || age < 18 || age > 99) return { error: 'age' };
@@ -433,6 +511,7 @@ function cleanAccountProfile(body, existing = {}) {
     avatar: cleanStr(body.avatar ?? existing.avatar, 4) || '🍵',
     color: /^#[0-9a-fA-F]{6}$/.test((body.color ?? existing.color) || '') ? (body.color ?? existing.color) : '#2c4f85',
     photo,
+    cover: COVERS.includes(body.cover) ? body.cover : (COVERS.includes(existing.cover) ? existing.cover : null),
   };
 }
 /* Never expose phone/email/password to other users. */
@@ -442,7 +521,9 @@ function levelOf(u) {
   let level = 1;
   thresholds.forEach((th, i) => { if (points >= th) level = i + 1; });
   const next = thresholds[level] ?? null;
-  return { level, points, nextPoints: next };
+  /* Owner automatic level: daily bonus stacks on the earned level. */
+  const levelBonus = isOwnerUser(u) ? (u.level_bonus || 0) : 0;
+  return { level: level + levelBonus, points, nextPoints: next, levelBonus };
 }
 function publicUser(u, extra = {}) {
   if (!u) return null;
@@ -450,10 +531,12 @@ function publicUser(u, extra = {}) {
   return {
     id: u.id, name: u.name, username: u.username, owner: isOwnerUser(u), age: u.age, gender: u.gender,
     country: u.country, district: u.district, interests: u.interests, bio: u.bio || '',
-    avatar: u.avatar, color: u.color, photo: u.photo || null,
+    avatar: u.avatar, color: u.color, photo: u.photo || null, cover: coverOf(u),
     ...levelOf(u),
     stats: {
-      chatSeconds: u.total_chat_seconds || 0, chats: u.chats_count || 0,
+      chatSeconds: u.total_chat_seconds || 0,
+      todayChatSeconds: u.today_chat_date === dhakaDateStr() ? (u.today_chat_seconds || 0) : 0,
+      chats: u.chats_count || 0,
       giftsSent: u.gifts_sent || 0, giftsReceived: u.gifts_received || 0, bonusPoints: u.bonus_points || 0,
     },
     ...streakOf(u),
@@ -464,6 +547,10 @@ function publicUser(u, extra = {}) {
    needs (invited friends for the achievement, friend total). */
 async function ownUser(u) {
   if (!u) return null;
+  if (isOwnerUser(u) && !u.owner_grant_done) {
+    const granted = await store.grantOwnerOnce(u.id).catch(() => null);
+    if (granted) u = granted;
+  }
   const [invited, friendCount] = await Promise.all([
     store.invitedCount(u.id).catch(() => 0),
     store.friendCount(u.id).catch(() => 0),
@@ -857,6 +944,8 @@ const queue = [];            // { id, since } waiting for a match
 const matchTimers = new Map();
 const partner = new Map();   // socket id -> partner socket id
 const pairSince = new Map(); // socket id -> match start ms
+const pairUsers = new Map(); // socket id -> account userId (survives disconnect, for time হিসাব)
+const MAX_ADDA_SECONDS = 4 * 60 * 60; // এক আড্ডায় সর্বোচ্চ ৪ ঘণ্টা গণনা, ভুয়া বাড়ানো যাবে না
 const profiles = new Map();  // socket id -> profile
 const blocked = new Map();   // socket id -> Set of blocked session ids
 const disconnectTimers = new Map(); // socket id -> grace timer (reconnect window)
@@ -894,7 +983,7 @@ function cleanProfile(p) {
     color: /^#[0-9a-fA-F]{6}$/.test(p.color || '') ? p.color : '#0e7490',
     bio: String(p.bio || '').trim().slice(0, 160),
     photo: validPhoto(p.photo) || null,
-    userId: null, username: null, owner: false,
+    userId: null, username: null, owner: false, cover: 'pink',
   };
 }
 
@@ -911,12 +1000,16 @@ function endPair(id, notify = true) {
     partner.delete(other);
     const since = pairSince.get(id);
     pairSince.delete(id); pairSince.delete(other);
+    const uidA = pairUsers.get(id), uidB = pairUsers.get(other);
+    pairUsers.delete(id); pairUsers.delete(other);
     if (since && ACCOUNTS_ON) {
-      const seconds = Math.floor((Date.now() - since) / 1000);
+      /* Server-measured duration only, capped — the client cannot inflate it.
+         Account ids were captured at match time, so a disconnect still
+         credits the person who dropped. */
+      const seconds = Math.min(MAX_ADDA_SECONDS, Math.floor((Date.now() - since) / 1000));
       if (seconds >= 5) {
-        const a = io.sockets.sockets.get(id), b = io.sockets.sockets.get(other);
-        if (a && a.data.userId) store.addStats(a.data.userId, { seconds }).catch(() => {});
-        if (b && b.data.userId) store.addStats(b.data.userId, { seconds }).catch(() => {});
+        if (uidA) store.addStats(uidA, { seconds }).catch(() => {});
+        if (uidB) store.addStats(uidB, { seconds }).catch(() => {});
       }
     }
     if (notify) io.to(other).emit('partner-left');
@@ -985,8 +1078,12 @@ function tryMatch(socket, allowAny = false) {
   { const today = dhakaDateStr();
     if (addasToday.date !== today) { addasToday.date = today; addasToday.count = 0; }
     addasToday.count += 1; }
-  pairSince.set(socket.id, Date.now());
-  pairSince.set(otherId, Date.now());
+  const startedAt = Date.now();
+  pairSince.set(socket.id, startedAt);
+  pairSince.set(otherId, startedAt);
+  { const os0 = io.sockets.sockets.get(otherId);
+    pairUsers.set(socket.id, socket.data.userId || null);
+    pairUsers.set(otherId, (os0 && os0.data.userId) || null); }
   if (ACCOUNTS_ON) {
     const os = io.sockets.sockets.get(otherId);
     for (const s of [socket, os]) {
@@ -995,11 +1092,16 @@ function tryMatch(socket, allowAny = false) {
         store.touchStreak(s.data.userId)
           .then((st) => { if (st) s.emit('streak', st); })
           .catch(() => {});
+        if (s.data.isOwner) {
+          store.touchOwnerDaily(s.data.userId)
+            .then((u) => { if (u) { const lv = levelOf(u); s.emit('owner-bonus', { level: lv.level, points: lv.points, levelBonus: lv.levelBonus }); } })
+            .catch(() => {});
+        }
       }
     }
   }
-  io.to(otherId).emit('matched', { profile: profiles.get(socket.id), initiator: true });
-  socket.emit('matched', { profile: profiles.get(otherId), initiator: false });
+  io.to(otherId).emit('matched', { profile: profiles.get(socket.id), initiator: true, startedAt });
+  socket.emit('matched', { profile: profiles.get(otherId), initiator: false, startedAt });
 }
 
 function leaveGroup(socket) {
@@ -1078,25 +1180,32 @@ io.on('connection', async (socket) => {
   socket.broadcast.emit('online', io.engine.clientsCount);
   socket.data.userId = null;
   socket.data.blockedAccounts = new Set();
-  if (ACCOUNTS_ON) {
+  /* Socket login is async; a fast 'join' must not race ahead of it and
+     lose the account identity (owner badge, cover, time হিসাব). */
+  socket.data.ensureUser = async () => {
+    if (socket.data.userId || !ACCOUNTS_ON) return;
     const uid = verifySession(parseCookies(socket.request).adda_session);
-    if (uid) {
-      const user = await store.userBy('id', uid).catch(() => null);
-      if (user) {
-        socket.data.userId = user.id;
-        socket.data.account = user;
-        socket.data.isOwner = isOwnerUser(user);
-        if (!onlineUsers.has(user.id)) onlineUsers.set(user.id, new Set());
-        const wasOffline = onlineUsers.get(user.id).size === 0;
-        onlineUsers.get(user.id).add(socket.id);
-        socket.data.blockedAccounts = new Set(await store.blockedIds(user.id).catch(() => []));
-        if (wasOffline) notifyPresence(user.id, true);
-      }
+    if (!uid) return;
+    const user = await store.userBy('id', uid).catch(() => null);
+    if (!user || socket.data.userId) return;
+    socket.data.userId = user.id;
+    socket.data.account = user;
+    socket.data.isOwner = isOwnerUser(user);
+    if (!onlineUsers.has(user.id)) onlineUsers.set(user.id, new Set());
+    const wasOffline = onlineUsers.get(user.id).size === 0;
+    onlineUsers.get(user.id).add(socket.id);
+    socket.data.blockedAccounts = new Set(await store.blockedIds(user.id).catch(() => []));
+    if (isOwnerUser(user) && !user.owner_grant_done) {
+      const granted = await store.grantOwnerOnce(user.id).catch(() => null);
+      if (granted) socket.data.account = granted;
     }
-  }
+    if (wasOffline) notifyPresence(user.id, true);
+  };
+  await socket.data.ensureUser();
 
   socket.on('join', async (raw) => {
     if (!floodOk(socket, 'join', 20, 60000)) return;
+    await socket.data.ensureUser();
     let profile = cleanProfile(raw);
     // Signed-in users: identity comes from the account, not the client.
     if (socket.data.userId) {
@@ -1114,6 +1223,8 @@ io.on('connection', async (socket) => {
           profile.level = lv.level; profile.points = lv.points;
           profile.streak = streakOf(user).streak;
           profile.chats = user.chats_count || 0;
+          profile.cover = coverOf(user);
+          profile.chatSeconds = user.total_chat_seconds || 0;
           profile.owner = isOwnerUser(user);
         }
       }
@@ -1202,6 +1313,7 @@ io.on('connection', async (socket) => {
   socket.on('group-counts', () => socket.emit('group-counts', groupCounts()));
   socket.on('group-join', async (raw) => {
     if (!floodOk(socket, 'group-join', 20, 60000)) return;
+    await socket.data.ensureUser();
     const room = raw && GROUP_ROOMS.includes(raw.room) ? raw.room : null;
     if (!room) return socket.emit('group-error', 'room');
     let profile = cleanProfile(raw.profile || raw);
@@ -1217,6 +1329,8 @@ io.on('connection', async (socket) => {
           profile.level = lv.level; profile.points = lv.points;
           profile.streak = streakOf(user).streak;
           profile.chats = user.chats_count || 0;
+          profile.cover = coverOf(user);
+          profile.chatSeconds = user.total_chat_seconds || 0;
           profile.owner = isOwnerUser(user);
         }
       }
