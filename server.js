@@ -377,6 +377,7 @@ app.get(['/', '/index.html'], (req, res) => {
 /* index:false — otherwise express.static serves public/index.html for '/'
    and the root copy is silently ignored, so the two copies can drift. */
 app.use(express.static(path.join(__dirname, 'public'), { index: false, maxAge: '1h' }));
+app.get('/og-image.jpg', (req, res) => res.set('Cache-Control', 'public, max-age=86400').sendFile(path.join(__dirname, 'og-image.jpg')));
 app.get('/robots.txt', (req, res) => res.type('text/plain').send('User-agent: *\nAllow: /\nSitemap: https://adda-setu.onrender.com/sitemap.xml\n'));
 app.get('/sitemap.xml', (req, res) => res.type('application/xml').send('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://adda-setu.onrender.com/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url></urlset>'));
 app.get('/health', (req, res) => res.json({ ok: true, online: io.engine.clientsCount, accounts: ACCOUNTS_ON, db: dbOk }));
