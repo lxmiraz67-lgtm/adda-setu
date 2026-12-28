@@ -62,12 +62,16 @@ CREATE TABLE IF NOT EXISTS users (
   chats_count INT NOT NULL DEFAULT 0,
   gifts_sent INT NOT NULL DEFAULT 0,
   gifts_received INT NOT NULL DEFAULT 0,
+  streak_count INT NOT NULL DEFAULT 0,
+  streak_last_date TEXT,
   created_at TIMESTAMPTZ DEFAULT now()
 );
 ALTER TABLE users ADD COLUMN IF NOT EXISTS total_chat_seconds INT NOT NULL DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS chats_count INT NOT NULL DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS gifts_sent INT NOT NULL DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS gifts_received INT NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS streak_count INT NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS streak_last_date TEXT;
 CREATE TABLE IF NOT EXISTS friendships (
   id TEXT PRIMARY KEY,
   requester_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -101,6 +105,34 @@ if (pool) {
 const mem = { users: new Map(), friendships: new Map(), blocks: [], reports: [] };
 const pairKey = (a, b) => [a, b].sort().join(':');
 
+/* ===== আড্ডার আগুন (daily streak) =====
+   A day counts only when a match really starts. Dates are Asia/Dhaka
+   calendar days (YYYY-MM-DD), so string compare works. */
+function dhakaDateStr(now = new Date()) {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
+}
+function shiftDateStr(dateStr, days) {
+  const d = new Date(dateStr + 'T00:00:00Z');
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+/* Pure streak logic: given the stored count/last day and today, what is
+   the new stored value after an adda starts today? */
+function nextStreak(prevCount, prevDate, today) {
+  if (prevDate === today) return { count: Math.max(1, prevCount || 0), lastDate: today };
+  if (prevDate === shiftDateStr(today, -1)) return { count: (prevCount || 0) + 1, lastDate: today };
+  return { count: 1, lastDate: today };
+}
+/* What to show: yesterday's streak is still alive (dim until today's
+   first adda); older than that it has gone out. */
+function streakOf(u, today = dhakaDateStr()) {
+  const count = u.streak_count || 0;
+  if (!count || !u.streak_last_date) return { streak: 0, streakToday: false };
+  if (u.streak_last_date === today) return { streak: count, streakToday: true };
+  if (u.streak_last_date === shiftDateStr(today, -1)) return { streak: count, streakToday: false };
+  return { streak: 0, streakToday: false };
+}
+
 const store = {
   async createUser(u) {
     if (pool) {
@@ -114,7 +146,7 @@ const store = {
     }
     if (u.phone && [...mem.users.values()].some((x) => x.phone === u.phone)) throw Object.assign(new Error('dup'), { code: '23505', constraint: 'phone' });
     if (u.username && [...mem.users.values()].some((x) => x.username === u.username)) throw Object.assign(new Error('dup'), { code: '23505', constraint: 'username' });
-    const row = { photo: null, bio: '', total_chat_seconds: 0, chats_count: 0, gifts_sent: 0, gifts_received: 0, ...u };
+    const row = { photo: null, bio: '', total_chat_seconds: 0, chats_count: 0, gifts_sent: 0, gifts_received: 0, streak_count: 0, streak_last_date: null, ...u };
     mem.users.set(u.id, row);
     return row;
   },
@@ -215,6 +247,29 @@ const store = {
       u.gifts_sent = (u.gifts_sent || 0) + (d.giftsSent || 0);
       u.gifts_received = (u.gifts_received || 0) + (d.giftsReceived || 0);
     } }
+  },
+  async touchStreak(userId) {
+    if (!userId) return null;
+    const today = dhakaDateStr();
+    const yesterday = shiftDateStr(today, -1);
+    if (pool) {
+      const r = await pool.query(
+        `UPDATE users SET
+           streak_count = CASE
+             WHEN streak_last_date = $2 THEN GREATEST(streak_count, 1)
+             WHEN streak_last_date = $3 THEN streak_count + 1
+             ELSE 1 END,
+           streak_last_date = $2
+         WHERE id = $1 RETURNING streak_count, streak_last_date`,
+        [userId, today, yesterday]);
+      return r.rows[0] ? { streak: r.rows[0].streak_count, streakToday: true } : null;
+    }
+    const u = mem.users.get(userId);
+    if (!u) return null;
+    const next = nextStreak(u.streak_count, u.streak_last_date, today);
+    u.streak_count = next.count;
+    u.streak_last_date = next.lastDate;
+    return { streak: next.count, streakToday: true };
   },
   async leaderboard(limit = 20) {
     if (pool) {
@@ -332,6 +387,7 @@ function levelOf(u) {
 }
 function publicUser(u, extra = {}) {
   if (!u) return null;
+  const { own, ...rest } = extra;
   return {
     id: u.id, name: u.name, username: u.username, age: u.age, gender: u.gender,
     country: u.country, district: u.district, interests: u.interests, bio: u.bio || '',
@@ -341,7 +397,8 @@ function publicUser(u, extra = {}) {
       chatSeconds: u.total_chat_seconds || 0, chats: u.chats_count || 0,
       giftsSent: u.gifts_sent || 0, giftsReceived: u.gifts_received || 0,
     },
-    ...extra,
+    ...(own ? streakOf(u) : {}),
+    ...rest,
   };
 }
 const normalizePhone = (v) => {
@@ -448,7 +505,7 @@ app.use('/api', api);
 
 api.get('/me', async (req, res) => {
   const u = await currentUser(req);
-  res.json({ user: u ? publicUser(u) : null });
+  res.json({ user: u ? publicUser(u, { own: true }) : null });
 });
 
 api.post('/auth/signup', async (req, res) => {
@@ -464,7 +521,7 @@ api.post('/auth/signup', async (req, res) => {
       id: crypto.randomUUID(), phone, password_hash: hashPassword(password), ...profile,
     });
     setSessionCookie(req, res, user.id);
-    res.json({ user: publicUser(user) });
+    res.json({ user: publicUser(user, { own: true }) });
   } catch (e) {
     if (e.code === '23505') return res.status(409).json({ error: String(e.constraint || e.message).includes('username') ? 'username-taken' : 'phone-taken' });
     console.error(e); res.status(500).json({ error: 'server' });
@@ -479,7 +536,7 @@ api.post('/auth/login', async (req, res) => {
     return res.status(401).json({ error: 'credentials' });
   }
   setSessionCookie(req, res, user.id);
-  res.json({ user: publicUser(user) });
+  res.json({ user: publicUser(user, { own: true }) });
 });
 
 api.post('/auth/logout', (req, res) => {
@@ -492,7 +549,7 @@ api.put('/profile', requireUser, async (req, res) => {
   if (profile.error) return res.status(400).json({ error: profile.error });
   try {
     const user = await store.updateUser(req.user.id, profile);
-    res.json({ user: publicUser(user) });
+    res.json({ user: publicUser(user, { own: true }) });
   } catch (e) {
     if (e.code === '23505') return res.status(409).json({ error: 'username-taken' });
     console.error(e); res.status(500).json({ error: 'server' });
@@ -810,9 +867,15 @@ function tryMatch(socket, allowAny = false) {
   pairSince.set(socket.id, Date.now());
   pairSince.set(otherId, Date.now());
   if (ACCOUNTS_ON) {
-    if (socket.data.userId) store.addStats(socket.data.userId, { chats: 1 }).catch(() => {});
     const os = io.sockets.sockets.get(otherId);
-    if (os && os.data.userId) store.addStats(os.data.userId, { chats: 1 }).catch(() => {});
+    for (const s of [socket, os]) {
+      if (s && s.data.userId) {
+        store.addStats(s.data.userId, { chats: 1 }).catch(() => {});
+        store.touchStreak(s.data.userId)
+          .then((st) => { if (st) s.emit('streak', st); })
+          .catch(() => {});
+      }
+    }
   }
   io.to(otherId).emit('matched', { profile: profiles.get(socket.id), initiator: true });
   socket.emit('matched', { profile: profiles.get(otherId), initiator: false });

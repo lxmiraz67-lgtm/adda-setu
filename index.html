@@ -47,6 +47,10 @@
   .wordmark { font-size:19px; font-weight:900; letter-spacing:.2px; text-shadow:0 2px 10px rgba(0,0,0,.55); }
   .logo .accent { color:#fbbf24; }
   .online-pill { margin-inline-start:auto; display:inline-flex; align-items:center; gap:6px; flex:none; background:rgba(7,20,42,.66); border:1px solid rgba(122,167,217,.45); backdrop-filter:blur(8px); padding:5px 8px; border-radius:999px; font-size:12px; font-weight:700; white-space:nowrap; }
+  .streak-pill { display:inline-flex; align-items:center; gap:3px; flex:none; background:rgba(43,10,54,.66); border:1px solid rgba(255,92,192,.55); backdrop-filter:blur(8px); padding:5px 9px; border-radius:999px; font-size:12.5px; font-weight:800; white-space:nowrap; color:#ffd9ec; }
+  .streak-pill .streak-flame { font-size:14px; line-height:1; filter:drop-shadow(0 0 5px rgba(255,122,26,.85)); }
+  .streak-pill.dim { color:#b9a8c9; border-color:rgba(255,255,255,.22); }
+  .streak-pill.dim .streak-flame { filter:grayscale(1); opacity:.45; }
   .dot { width:8px; height:8px; border-radius:50%; background:#34d399; animation:pulse 1.8s infinite; }
   @keyframes pulse { 0%{box-shadow:0 0 0 0 rgba(52,211,153,.7)} 70%{box-shadow:0 0 0 8px rgba(52,211,153,0)} 100%{box-shadow:0 0 0 0 rgba(52,211,153,0)} }
   .icon-btn { flex:none; width:36px; height:36px; border-radius:50%; font-size:18px; display:grid; place-items:center; background:rgba(7,20,42,.66); border:1px solid rgba(255,255,255,.28); backdrop-filter:blur(8px); }
@@ -1626,6 +1630,7 @@
   <header class="topbar">
     <div class="logo" role="img" aria-label="Adda সেতু"><svg class="logo-mark" viewBox="0 0 48 36" aria-hidden="true" focusable="false"><defs><linearGradient id="lg1" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ff2ea6"/><stop offset="1" stop-color="#8b2ff7"/></linearGradient></defs><path d="M4 26 Q24 2 44 26" fill="none" stroke="url(#lg1)" stroke-width="3.4" stroke-linecap="round"/><path d="M10 26 Q24 10 38 26" fill="none" stroke="url(#lg1)" stroke-width="2.2" stroke-linecap="round" opacity=".65"/><line x1="3" y1="29" x2="45" y2="29" stroke="#f4f7fc" stroke-width="3" stroke-linecap="round"/><line x1="15" y1="20.5" x2="15" y2="29" stroke="#c3d5ef" stroke-width="1.8"/><line x1="24" y1="15.5" x2="24" y2="29" stroke="#c3d5ef" stroke-width="1.8"/><line x1="33" y1="20.5" x2="33" y2="29" stroke="#c3d5ef" stroke-width="1.8"/><circle cx="6" cy="21" r="3.4" fill="#ff2ea6"/><circle cx="42" cy="21" r="3.4" fill="#a855f7"/></svg><span class="wordmark">Adda<span class="accent">সেতু</span></span></div>
     <div class="online-pill" data-i18n-aria="onlineAria" aria-label="এখন অনলাইনে"><span class="dot"></span><span id="onlineCount">০</span>&nbsp;<span class="online-word" data-i18n="online">জন অনলাইনে</span></div>
+    <div class="streak-pill dim" id="streakPill" role="img" aria-label="আড্ডার আগুন" title="আড্ডার আগুন — প্রতিদিন আড্ডা দিলে বাড়বে"><span class="streak-flame">🔥</span><span id="streakCount">০</span></div>
     <button class="icon-btn" id="shareBtnTop" data-i18n-aria="shareAria" aria-label="বন্ধুকে ডাকো — লিংক শেয়ার করো">🔗</button>
     <button class="auth-pill" id="authBtnTop" type="button"><span class="aa" id="authBtnAvatar">👤</span><span class="tx" id="authBtnText">Sign in</span></button>
     <button class="lang-btn" id="langBtn" aria-haspopup="true" aria-label="ভাষা বেছে নাও">বাংলা</button>
@@ -2403,7 +2408,7 @@ socket.on('matched',async({profile,initiator})=>{
   const t1=document.createElement('span'); t1.textContent=catLabel(p.category||category); tags.appendChild(t1);
   if(p.interests){ const t2=document.createElement('span'); t2.className='amber'; t2.textContent='💛 '+p.interests; tags.appendChild(t2); }
   topicIdx=Math.floor(Math.random()*10); paintTopics();
-  localChatStart=Date.now(); bumpLocalStats({chats:1});
+  localChatStart=Date.now(); bumpLocalStats({chats:1}); bumpGuestStreak();
   $('giftPanel').classList.add('hidden');
   $('chatTopic').classList.remove('hidden');
   show('chat');
@@ -2572,7 +2577,7 @@ function applyLang(code){
   $('pip').dataset.you=t('you');
   document.querySelectorAll('#avatars button').forEach((b,i)=>b.setAttribute('aria-label',t('avatarAria')+' '+avatarList[i]));
   document.querySelectorAll('#colors button').forEach((b,i)=>b.setAttribute('aria-label',t('colorAria')+' '+colorList[i]));
-  paintRemote(); paintCatButtons(); paintChip(); paintTopics(); paintControls(); paintOnline(); paintCreator(); paintAuthUI(); paintAuthSheet(); renderFriends(); renderProfileScreen(); paintDaily(); paintNotifBtn(); renderLeaderboard(); paintMoodButtons(); renderRooms(); paintGroupVoice();
+  paintRemote(); paintCatButtons(); paintChip(); paintTopics(); paintControls(); paintOnline(); paintCreator(); paintAuthUI(); paintAuthSheet(); renderFriends(); renderProfileScreen(); paintDaily(); paintStreak(); paintNotifBtn(); renderLeaderboard(); paintMoodButtons(); renderRooms(); paintGroupVoice();
   if(searching) paintSearchSub();
 }
 let creatorTimer=null;
@@ -2665,6 +2670,53 @@ function setAvatarEl(el, person){
   el.style.background = (person && person.color) || '#2c4f85';
 }
 
+/* ===== আড্ডার আগুন (daily streak) =====
+   Account streak lives in the database (server sends it); guest streak
+   lives in localStorage. A day counts when a match really starts. */
+function dhakaToday(){
+  try { return new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Dhaka',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date()); }
+  catch(e){ return new Date().toISOString().slice(0,10); }
+}
+function shiftDay(dateStr, days){
+  const d = new Date(dateStr + 'T00:00:00Z');
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0,10);
+}
+function guestStreak(){
+  try { return JSON.parse(localStorage.getItem('adda-streak') || '{}'); } catch(e){ return {}; }
+}
+function streakDisplay(){
+  const today = dhakaToday();
+  if (me && typeof me.streak === 'number') return { count: me.streak, lit: !!me.streakToday };
+  const g = guestStreak();
+  if (!g.count || !g.last) return { count: 0, lit: false };
+  if (g.last === today) return { count: g.count, lit: true };
+  if (g.last === shiftDay(today, -1)) return { count: g.count, lit: false };
+  return { count: 0, lit: false };
+}
+function paintStreak(){
+  const pill = $('streakPill');
+  if (!pill) return;
+  const s = streakDisplay();
+  $('streakCount').textContent = num(s.count);
+  pill.classList.toggle('dim', !s.lit);
+}
+function bumpGuestStreak(){
+  if (me) return; // account streak is counted by the server
+  const today = dhakaToday();
+  const g = guestStreak();
+  let count;
+  if (g.last === today) count = Math.max(1, g.count || 0);
+  else if (g.last === shiftDay(today, -1)) count = (g.count || 0) + 1;
+  else count = 1;
+  try { localStorage.setItem('adda-streak', JSON.stringify({ count, last: today })); } catch(e){}
+  paintStreak();
+}
+socket.on('streak', d => {
+  if (me && d && typeof d.streak === 'number') { me.streak = d.streak; me.streakToday = true; }
+  paintStreak();
+});
+
 function paintAuthUI(){
   const pill = $('authBtnTop');
   if (me) {
@@ -2678,6 +2730,7 @@ function paintAuthUI(){
   }
   $('usernameField').classList.toggle('hidden', !me);
   paintPhotoPreview();
+  paintStreak();
 }
 function paintPhotoPreview(){
   const box = $('photoPreview');
