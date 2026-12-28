@@ -2,9 +2,15 @@ const express = require('express');
 const http = require('http');
 const path = require('path');
 const crypto = require('crypto');
+const fs = require('fs');
+const zlib = require('zlib');
 const { Server } = require('socket.io');
 
 const app = express();
+/* Render sits behind one proxy hop: without this req.ip is the proxy for
+   everyone, so the login rate limit would lock out all users together. */
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: '*' }, maxHttpBufferSize: 2e6,
   /* reconnect-fix-v2: restore socket id/data after a network blip */
@@ -85,9 +91,10 @@ CREATE TABLE IF NOT EXISTS reports (
 );`;
 
 let dbReady = Promise.resolve(false);
+let dbOk = !pool;
 if (pool) {
-  dbReady = pool.query(SCHEMA).then(() => { console.log('Database ready.'); return true; })
-    .catch((e) => { console.error('Database init failed:', e.message); return false; });
+  dbReady = pool.query(SCHEMA).then(() => { dbOk = true; console.log('Database ready.'); return true; })
+    .catch((e) => { dbOk = false; console.error('Database init failed:', e.message); return false; });
 }
 
 /* Store interface shared by Postgres and the in-memory test store. */
@@ -245,7 +252,11 @@ function parseCookies(req) {
   const out = {};
   for (const part of String(req.headers.cookie || '').split(';')) {
     const i = part.indexOf('=');
-    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    if (i > 0) {
+      const raw = part.slice(i + 1).trim();
+      try { out[part.slice(0, i).trim()] = decodeURIComponent(raw); }
+      catch { out[part.slice(0, i).trim()] = raw; } // malformed cookie must not crash the request
+    }
   }
   return out;
 }
@@ -263,7 +274,8 @@ function checkPassword(pw, stored) {
   if (!stored || !stored.startsWith('scrypt$')) return false;
   const [, salt, hash] = stored.split('$');
   const calc = crypto.scryptSync(pw, salt, 64);
-  return crypto.timingSafeEqual(calc, Buffer.from(hash, 'hex'));
+  const storedBuf = Buffer.from(hash || '', 'hex');
+  return storedBuf.length === calc.length && crypto.timingSafeEqual(calc, storedBuf);
 }
 
 /* Rate limit: login/signup attempts per IP+identifier */
@@ -273,6 +285,9 @@ function rateLimited(key) {
   const list = (attempts.get(key) || []).filter((t) => now - t < 15 * 60 * 1000);
   list.push(now);
   attempts.set(key, list);
+  if (attempts.size > 5000) { // prune stale keys so the map cannot grow forever
+    for (const [k, v] of attempts) if (!v.some((t) => now - t < 15 * 60 * 1000)) attempts.delete(k);
+  }
   return list.length > 12;
 }
 
@@ -335,12 +350,36 @@ const normalizePhone = (v) => {
 };
 
 /* ================= HTTP API ================= */
+app.use((req, res, next) => {
+  res.set({
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'X-Frame-Options': 'SAMEORIGIN',
+    'Permissions-Policy': 'camera=(self), microphone=(self), geolocation=()',
+  });
+  next();
+});
 app.use(express.json({ limit: '300kb' }));
-app.use(express.static(path.join(__dirname, 'public')));
-app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
+/* The single-file page is ~400KB; gzip it once at boot (~5x smaller on
+   mobile data) and let browsers revalidate cheaply with an ETag. */
+const indexHtml = fs.readFileSync(path.join(__dirname, 'index.html'));
+const indexGzip = zlib.gzipSync(indexHtml, { level: 9 });
+const indexEtag = '"' + crypto.createHash('sha256').update(indexHtml).digest('hex').slice(0, 16) + '"';
+app.get(['/', '/index.html'], (req, res) => {
+  res.set({ 'Content-Type': 'text/html; charset=utf-8', ETag: indexEtag, 'Cache-Control': 'no-cache', Vary: 'Accept-Encoding' });
+  if (req.headers['if-none-match'] === indexEtag) return res.status(304).end();
+  if (/\bgzip\b/.test(req.headers['accept-encoding'] || '')) {
+    res.set('Content-Encoding', 'gzip');
+    return res.send(indexGzip);
+  }
+  res.send(indexHtml);
+});
+/* index:false — otherwise express.static serves public/index.html for '/'
+   and the root copy is silently ignored, so the two copies can drift. */
+app.use(express.static(path.join(__dirname, 'public'), { index: false, maxAge: '1h' }));
 app.get('/robots.txt', (req, res) => res.type('text/plain').send('User-agent: *\nAllow: /\nSitemap: https://adda-setu.onrender.com/sitemap.xml\n'));
 app.get('/sitemap.xml', (req, res) => res.type('application/xml').send('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://adda-setu.onrender.com/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url></urlset>'));
-app.get('/health', (req, res) => res.json({ ok: true, online: io.engine.clientsCount, accounts: ACCOUNTS_ON }));
+app.get('/health', (req, res) => res.json({ ok: true, online: io.engine.clientsCount, accounts: ACCOUNTS_ON, db: dbOk }));
 
 const GOOGLE_ON = !!(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET);
 const FACEBOOK_ON = !!(process.env.FACEBOOK_APP_ID && process.env.FACEBOOK_APP_SECRET);
@@ -803,6 +842,19 @@ async function notifyPresence(userId, online) {
   } catch (e) { /* presence is best-effort */ }
 }
 
+/* Per-socket flood guard: without it one client can spam chat/images/gifts
+   and relay megabytes through the free Render instance. Limits are far
+   above normal human use (signalling allows many ICE candidates). */
+function floodOk(socket, key, max, windowMs) {
+  const now = Date.now();
+  socket.data.flood = socket.data.flood || {};
+  const list = (socket.data.flood[key] || []).filter((t) => now - t < windowMs);
+  if (list.length >= max) { socket.data.flood[key] = list; return false; }
+  list.push(now);
+  socket.data.flood[key] = list;
+  return true;
+}
+
 io.on('connection', async (socket) => {
   const grace = disconnectTimers.get(socket.id);
   if (grace) { clearTimeout(grace); disconnectTimers.delete(socket.id); }
@@ -828,6 +880,7 @@ io.on('connection', async (socket) => {
   }
 
   socket.on('join', async (raw) => {
+    if (!floodOk(socket, 'join', 20, 60000)) return;
     let profile = cleanProfile(raw);
     // Signed-in users: identity comes from the account, not the client.
     if (socket.data.userId) {
@@ -861,17 +914,20 @@ io.on('connection', async (socket) => {
   });
 
   socket.on('next', () => {
+    if (!floodOk(socket, 'next', 30, 60000)) return;
     if (!profiles.has(socket.id)) return;
     endPair(socket.id);
     tryMatch(socket);
   });
   socket.on('stop', () => endPair(socket.id));
   socket.on('chat', (text) => {
+    if (!floodOk(socket, 'chat', 40, 10000)) return;
     const other = partner.get(socket.id);
     const msg = String(text || '').trim().slice(0, 500);
     if (other && msg) io.to(other).emit('chat', msg);
   });
   socket.on('gift', (gift) => {
+    if (!floodOk(socket, 'gift', 30, 10000)) return;
     const other = partner.get(socket.id);
     const allowed = ['tea', 'flower', 'heart', 'star', 'cake', 'rocket'];
     if (!other || !allowed.includes(gift)) return;
@@ -883,14 +939,17 @@ io.on('connection', async (socket) => {
     }
   });
   socket.on('typing', () => {
+    if (!floodOk(socket, 'typing', 40, 10000)) return;
     const other = partner.get(socket.id);
     if (other) io.to(other).emit('typing');
   });
   socket.on('signal', (data) => {
+    if (!floodOk(socket, 'signal', 300, 60000)) return;
     const other = partner.get(socket.id);
     if (other && data && typeof data === 'object') io.to(other).emit('signal', data);
   });
   socket.on('chat-image', (data) => {
+    if (!floodOk(socket, 'image', 8, 60000)) return;
     const other = partner.get(socket.id);
     if (!other || typeof data !== 'string') return;
     if (!/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(data) || data.length > 700000) return;
@@ -898,6 +957,7 @@ io.on('connection', async (socket) => {
   });
   socket.on('group-counts', () => socket.emit('group-counts', groupCounts()));
   socket.on('group-join', async (raw) => {
+    if (!floodOk(socket, 'group-join', 20, 60000)) return;
     const room = raw && GROUP_ROOMS.includes(raw.room) ? raw.room : null;
     if (!room) return socket.emit('group-error', 'room');
     let profile = cleanProfile(raw.profile || raw);
@@ -925,28 +985,33 @@ io.on('connection', async (socket) => {
     io.emit('group-counts', groupCounts());
   });
   socket.on('group-chat', (text) => {
+    if (!floodOk(socket, 'group-chat', 40, 10000)) return;
     const room = socket.data.groupRoom;
     const msg = String(text || '').trim().slice(0, 500);
     if (!room || !msg) return;
     socket.to('group:' + room).emit('group-chat', { id: socket.id, text: msg });
   });
   socket.on('group-image', (data) => {
+    if (!floodOk(socket, 'group-image', 8, 60000)) return;
     const room = socket.data.groupRoom;
     if (!room || typeof data !== 'string') return;
     if (!/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(data) || data.length > 700000) return;
     socket.to('group:' + room).emit('group-image', { id: socket.id, image: data });
   });
   socket.on('group-signal', ({ to, data } = {}) => {
+    if (!floodOk(socket, 'group-signal', 600, 60000)) return;
     const room = socket.data.groupRoom;
     if (!room || !to || !groupRooms.get(room).has(to)) return;
     io.to(to).emit('group-signal', { from: socket.id, data });
   });
   socket.on('group-leave', () => leaveGroup(socket));
   socket.on('report', async (reason) => {
+    if (!floodOk(socket, 'report', 10, 60000)) return;
     const other = partner.get(socket.id);
     if (other) {
       const entry = { from: socket.id, against: other, reason: String(reason || '').slice(0, 200), at: new Date().toISOString() };
       reports.push(entry);
+      if (reports.length > 200) reports.splice(0, reports.length - 200);
       console.log('Report:', entry);
       if (ACCOUNTS_ON) {
         const otherSocket = io.sockets.sockets.get(other);
@@ -994,6 +1059,16 @@ io.on('connection', async (socket) => {
     if (timer.unref) timer.unref();
     disconnectTimers.set(socket.id, timer);
   });
+});
+
+/* Clean JSON errors instead of Express' default HTML error page. */
+app.use('/api', (req, res) => res.status(404).json({ error: 'not-found' }));
+app.use((err, req, res, next) => {
+  if (err && (err.type === 'entity.parse.failed' || err.type === 'entity.too.large')) {
+    return res.status(err.status || 400).json({ error: 'bad-request' });
+  }
+  console.error(err);
+  res.status(500).json({ error: 'server' });
 });
 
 dbReady.finally(() => server.listen(PORT, () => console.log(`Adda Setu running on port ${PORT} (accounts: ${ACCOUNTS_ON ? 'on' : 'guest mode'})`)));
