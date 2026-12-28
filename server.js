@@ -235,6 +235,18 @@ const store = {
     }
     return [...mem.friendships.values()].filter((f) => f.requester_id === userId || f.addressee_id === userId);
   },
+  /* Profile upgrade counts, from existing data only. */
+  async invitedCount(userId) {
+    if (pool) {
+      const r = await pool.query('SELECT COUNT(*)::int AS n FROM users WHERE referred_by = $1', [userId]);
+      return r.rows[0] ? r.rows[0].n : 0;
+    }
+    return [...mem.users.values()].filter((x) => x.referred_by === userId).length;
+  },
+  async friendCount(userId) {
+    const rows = await store.friendshipsOf(userId);
+    return rows.filter((f) => f.status === 'accepted' || f.status === 'friend').length;
+  },
   async addBlock(blocker, blocked) {
     if (pool) await pool.query('INSERT INTO blocks (blocker_id,blocked_id) VALUES ($1,$2) ON CONFLICT DO NOTHING', [blocker, blocked]);
     else if (!mem.blocks.some((b) => b.blocker_id === blocker && b.blocked_id === blocked)) mem.blocks.push({ blocker_id: blocker, blocked_id: blocked });
@@ -416,8 +428,8 @@ function cleanAccountProfile(body, existing = {}) {
     gender: ['male', 'female', 'other'].includes(body.gender ?? existing.gender) ? (body.gender ?? existing.gender) : 'other',
     country: cleanStr(body.country ?? existing.country, 40),
     district: cleanStr(body.district ?? existing.district, 40),
-    interests: cleanStr(body.interests ?? existing.interests, 120),
-    bio: cleanStr(body.bio ?? existing.bio, 160),
+    interests: cleanStr(body.interests ?? existing.interests, 120).replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim(),
+    bio: cleanStr(body.bio ?? existing.bio, 160).replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim(),
     avatar: cleanStr(body.avatar ?? existing.avatar, 4) || '🍵',
     color: /^#[0-9a-fA-F]{6}$/.test((body.color ?? existing.color) || '') ? (body.color ?? existing.color) : '#2c4f85',
     photo,
@@ -444,9 +456,19 @@ function publicUser(u, extra = {}) {
       chatSeconds: u.total_chat_seconds || 0, chats: u.chats_count || 0,
       giftsSent: u.gifts_sent || 0, giftsReceived: u.gifts_received || 0, bonusPoints: u.bonus_points || 0,
     },
-    ...(own ? streakOf(u) : {}),
+    ...streakOf(u),
     ...rest,
   };
+}
+/* Own profile: public shape + counts only the owner of the account
+   needs (invited friends for the achievement, friend total). */
+async function ownUser(u) {
+  if (!u) return null;
+  const [invited, friendCount] = await Promise.all([
+    store.invitedCount(u.id).catch(() => 0),
+    store.friendCount(u.id).catch(() => 0),
+  ]);
+  return publicUser(u, { own: true, invited, friendCount });
 }
 const normalizePhone = (v) => {
   const p = String(v || '').replace(/[\s()-]/g, '');
@@ -573,7 +595,7 @@ app.use('/api', api);
 
 api.get('/me', async (req, res) => {
   const u = await currentUser(req);
-  res.json({ user: u ? publicUser(u, { own: true }) : null });
+  res.json({ user: await ownUser(u) });
 });
 
 /* Owner-only site হিসাব. Guest and every other account get 403. */
@@ -603,7 +625,7 @@ api.post('/auth/signup', async (req, res) => {
     const referral = await store.applyReferral(user.id, req.body.ref).catch(() => null);
     if (referral) user = (await store.userBy('id', user.id).catch(() => null)) || user;
     setSessionCookie(req, res, user.id);
-    res.json({ user: publicUser(user, { own: true }), referral });
+    res.json({ user: await ownUser(user), referral });
   } catch (e) {
     if (e.code === '23505') return res.status(409).json({ error: String(e.constraint || e.message).includes('username') ? 'username-taken' : 'phone-taken' });
     console.error(e); res.status(500).json({ error: 'server' });
@@ -618,7 +640,7 @@ api.post('/auth/login', async (req, res) => {
     return res.status(401).json({ error: 'credentials' });
   }
   setSessionCookie(req, res, user.id);
-  res.json({ user: publicUser(user, { own: true }) });
+  res.json({ user: await ownUser(user) });
 });
 
 api.post('/auth/logout', (req, res) => {
@@ -631,7 +653,7 @@ api.put('/profile', requireUser, async (req, res) => {
   if (profile.error) return res.status(400).json({ error: profile.error });
   try {
     const user = await store.updateUser(req.user.id, profile);
-    res.json({ user: publicUser(user, { own: true }) });
+    res.json({ user: await ownUser(user) });
   } catch (e) {
     if (e.code === '23505') return res.status(409).json({ error: 'username-taken' });
     console.error(e); res.status(500).json({ error: 'server' });
@@ -1056,7 +1078,14 @@ io.on('connection', async (socket) => {
           interests: user.interests, avatar: user.avatar, color: user.color,
           bio: user.bio, photo: user.photo,
         });
-        if (profile) { profile.userId = user.id; profile.username = user.username; profile.level = levelOf(user).level; profile.owner = isOwnerUser(user); }
+        if (profile) {
+          const lv = levelOf(user);
+          profile.userId = user.id; profile.username = user.username;
+          profile.level = lv.level; profile.points = lv.points;
+          profile.streak = streakOf(user).streak;
+          profile.chats = user.chats_count || 0;
+          profile.owner = isOwnerUser(user);
+        }
       }
     }
     if (!profile) return socket.emit('join-error', 'নাম দিন এবং বয়স ১৮ বা তার বেশি হতে হবে।');
@@ -1132,7 +1161,14 @@ io.on('connection', async (socket) => {
         profile = cleanProfile({ ...(raw.profile || {}), name: user.name, age: user.age, gender: user.gender,
           country: user.country, district: user.district, interests: user.interests,
           avatar: user.avatar, color: user.color, bio: user.bio, photo: user.photo });
-        if (profile) { profile.userId = user.id; profile.username = user.username; profile.level = levelOf(user).level; profile.owner = isOwnerUser(user); }
+        if (profile) {
+          const lv = levelOf(user);
+          profile.userId = user.id; profile.username = user.username;
+          profile.level = lv.level; profile.points = lv.points;
+          profile.streak = streakOf(user).streak;
+          profile.chats = user.chats_count || 0;
+          profile.owner = isOwnerUser(user);
+        }
       }
     }
     if (!profile) return socket.emit('group-error', 'profile');
