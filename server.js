@@ -105,6 +105,12 @@ if (pool) {
 const mem = { users: new Map(), friendships: new Map(), blocks: [], reports: [] };
 const pairKey = (a, b) => [a, b].sort().join(':');
 
+/* ===== Owner (site মালিক) =====
+   Exactly one account is the owner, recognised server-side by its
+   database username (case-insensitive). The client can never claim it. */
+const OWNER_USERNAME = 'tammzy1';
+const isOwnerUser = (u) => !!u && String(u.username || '').trim().toLowerCase() === OWNER_USERNAME;
+
 /* ===== আড্ডার আগুন (daily streak) =====
    A day counts only when a match really starts. Dates are Asia/Dhaka
    calendar days (YYYY-MM-DD), so string compare works. */
@@ -118,9 +124,11 @@ function shiftDateStr(dateStr, days) {
 }
 /* Pure streak logic: given the stored count/last day and today, what is
    the new stored value after an adda starts today? */
-function nextStreak(prevCount, prevDate, today) {
+function nextStreak(prevCount, prevDate, today, freeze = false) {
   if (prevDate === today) return { count: Math.max(1, prevCount || 0), lastDate: today };
   if (prevDate === shiftDateStr(today, -1)) return { count: (prevCount || 0) + 1, lastDate: today };
+  /* Owner streak freeze: one missed day does not put the flame out. */
+  if (freeze && prevDate === shiftDateStr(today, -2)) return { count: (prevCount || 0) + 1, lastDate: today };
   return { count: 1, lastDate: today };
 }
 /* What to show: yesterday's streak is still alive (dim until today's
@@ -130,6 +138,8 @@ function streakOf(u, today = dhakaDateStr()) {
   if (!count || !u.streak_last_date) return { streak: 0, streakToday: false };
   if (u.streak_last_date === today) return { streak: count, streakToday: true };
   if (u.streak_last_date === shiftDateStr(today, -1)) return { streak: count, streakToday: false };
+  /* Owner freeze window: still alive (dim) on the second day. */
+  if (isOwnerUser(u) && u.streak_last_date === shiftDateStr(today, -2)) return { streak: count, streakToday: false };
   return { streak: 0, streakToday: false };
 }
 
@@ -252,21 +262,23 @@ const store = {
     if (!userId) return null;
     const today = dhakaDateStr();
     const yesterday = shiftDateStr(today, -1);
+    const dayBefore = shiftDateStr(today, -2);
     if (pool) {
       const r = await pool.query(
         `UPDATE users SET
            streak_count = CASE
              WHEN streak_last_date = $2 THEN GREATEST(streak_count, 1)
              WHEN streak_last_date = $3 THEN streak_count + 1
+             WHEN lower(username) = $5 AND streak_last_date = $4 THEN streak_count + 1
              ELSE 1 END,
            streak_last_date = $2
          WHERE id = $1 RETURNING streak_count, streak_last_date`,
-        [userId, today, yesterday]);
+        [userId, today, yesterday, dayBefore, OWNER_USERNAME]);
       return r.rows[0] ? { streak: r.rows[0].streak_count, streakToday: true } : null;
     }
     const u = mem.users.get(userId);
     if (!u) return null;
-    const next = nextStreak(u.streak_count, u.streak_last_date, today);
+    const next = nextStreak(u.streak_count, u.streak_last_date, today, isOwnerUser(u));
     u.streak_count = next.count;
     u.streak_last_date = next.lastDate;
     return { streak: next.count, streakToday: true };
@@ -277,6 +289,13 @@ const store = {
       return r.rows;
     }
     return [...mem.users.values()].sort((a, b) => (b.total_chat_seconds || 0) - (a.total_chat_seconds || 0)).slice(0, limit);
+  },
+  async countUsers() {
+    if (pool) {
+      const r = await pool.query('SELECT COUNT(*)::int AS n FROM users');
+      return r.rows[0] ? r.rows[0].n : 0;
+    }
+    return mem.users.size;
   },
   async addReport(fromId, againstId, reason) {
     if (pool) await pool.query('INSERT INTO reports (id,from_id,against_id,reason) VALUES ($1,$2,$3,$4)',
@@ -389,7 +408,7 @@ function publicUser(u, extra = {}) {
   if (!u) return null;
   const { own, ...rest } = extra;
   return {
-    id: u.id, name: u.name, username: u.username, age: u.age, gender: u.gender,
+    id: u.id, name: u.name, username: u.username, owner: isOwnerUser(u), age: u.age, gender: u.gender,
     country: u.country, district: u.district, interests: u.interests, bio: u.bio || '',
     avatar: u.avatar, color: u.color, photo: u.photo || null,
     ...levelOf(u),
@@ -506,6 +525,18 @@ app.use('/api', api);
 api.get('/me', async (req, res) => {
   const u = await currentUser(req);
   res.json({ user: u ? publicUser(u, { own: true }) : null });
+});
+
+/* Owner-only site হিসাব. Guest and every other account get 403. */
+api.get('/owner/stats', async (req, res) => {
+  const u = await currentUser(req);
+  if (!isOwnerUser(u)) return res.status(403).json({ error: 'owner-only' });
+  const today = dhakaDateStr();
+  res.json({
+    online: io.engine.clientsCount,
+    accounts: await store.countUsers().catch(() => null),
+    addasToday: addasToday.date === today ? addasToday.count : 0,
+  });
 });
 
 api.post('/auth/signup', async (req, res) => {
@@ -746,6 +777,9 @@ const profiles = new Map();  // socket id -> profile
 const blocked = new Map();   // socket id -> Set of blocked session ids
 const disconnectTimers = new Map(); // socket id -> grace timer (reconnect window)
 const reports = [];
+/* Owner stats: matches started today (Asia/Dhaka). In-memory, resets
+   on restart like the rest of the matching state. */
+const addasToday = { date: dhakaDateStr(), count: 0 };
 const GROUP_ROOMS = ['general', 'music', 'cinema', 'sports', 'study', 'fun'];
 const groupRooms = new Map(GROUP_ROOMS.map((r) => [r, new Map()])); // room -> socketId -> profile
 const GROUP_MAX = 8;
@@ -776,7 +810,7 @@ function cleanProfile(p) {
     color: /^#[0-9a-fA-F]{6}$/.test(p.color || '') ? p.color : '#0e7490',
     bio: String(p.bio || '').trim().slice(0, 160),
     photo: validPhoto(p.photo) || null,
-    userId: null, username: null,
+    userId: null, username: null, owner: false,
   };
 }
 
@@ -864,6 +898,9 @@ function tryMatch(socket, allowAny = false) {
   leaveQueue(socket.id);
   partner.set(socket.id, otherId);
   partner.set(otherId, socket.id);
+  { const today = dhakaDateStr();
+    if (addasToday.date !== today) { addasToday.date = today; addasToday.count = 0; }
+    addasToday.count += 1; }
   pairSince.set(socket.id, Date.now());
   pairSince.set(otherId, Date.now());
   if (ACCOUNTS_ON) {
@@ -934,6 +971,7 @@ io.on('connection', async (socket) => {
       if (user) {
         socket.data.userId = user.id;
         socket.data.account = user;
+        socket.data.isOwner = isOwnerUser(user);
         if (!onlineUsers.has(user.id)) onlineUsers.set(user.id, new Set());
         const wasOffline = onlineUsers.get(user.id).size === 0;
         onlineUsers.get(user.id).add(socket.id);
@@ -956,7 +994,7 @@ io.on('connection', async (socket) => {
           interests: user.interests, avatar: user.avatar, color: user.color,
           bio: user.bio, photo: user.photo,
         });
-        if (profile) { profile.userId = user.id; profile.username = user.username; profile.level = levelOf(user).level; }
+        if (profile) { profile.userId = user.id; profile.username = user.username; profile.level = levelOf(user).level; profile.owner = isOwnerUser(user); }
       }
     }
     if (!profile) return socket.emit('join-error', 'নাম দিন এবং বয়স ১৮ বা তার বেশি হতে হবে।');
@@ -991,7 +1029,8 @@ io.on('connection', async (socket) => {
     if (other && msg) io.to(other).emit('chat', msg);
   });
   socket.on('gift', (gift) => {
-    if (!floodOk(socket, 'gift', 30, 10000)) return;
+    /* Owner facility: no gift rate limit. Everyone else keeps 30/10s. */
+    if (!socket.data.isOwner && !floodOk(socket, 'gift', 30, 10000)) return;
     const other = partner.get(socket.id);
     const allowed = ['tea', 'flower', 'heart', 'star', 'cake', 'rocket'];
     if (!other || !allowed.includes(gift)) return;
@@ -1031,7 +1070,7 @@ io.on('connection', async (socket) => {
         profile = cleanProfile({ ...(raw.profile || {}), name: user.name, age: user.age, gender: user.gender,
           country: user.country, district: user.district, interests: user.interests,
           avatar: user.avatar, color: user.color, bio: user.bio, photo: user.photo });
-        if (profile) { profile.userId = user.id; profile.username = user.username; profile.level = levelOf(user).level; }
+        if (profile) { profile.userId = user.id; profile.username = user.username; profile.level = levelOf(user).level; profile.owner = isOwnerUser(user); }
       }
     }
     if (!profile) return socket.emit('group-error', 'profile');
