@@ -1019,10 +1019,11 @@ async function notifyPresence(userId, online) {
   if (!ACCOUNTS_ON) return;
   try {
     const rows = await store.friendshipsOf(userId);
+    const meRow = online ? await store.userBy('id', userId).catch(() => null) : null;
     for (const f of rows) {
       if (f.status !== 'accepted') continue;
       const other = f.requester_id === userId ? f.addressee_id : f.requester_id;
-      notifyUser(other, 'friend-presence', { userId, online });
+      notifyUser(other, 'friend-presence', { userId, online, name: meRow ? meRow.name : null, owner: meRow ? isOwnerUser(meRow) : false });
     }
   } catch (e) { /* presence is best-effort */ }
 }
@@ -1039,6 +1040,35 @@ function floodOk(socket, key, max, windowMs) {
   socket.data.flood[key] = list;
   return true;
 }
+
+/* কথা শুরু করার প্রশ্ন: হালকা, মজার, ব্যক্তিগত নয়। Server থেকে যায়
+   যাতে কেউ নিজের লেখা system message সাজিয়ে পাঠাতে না পারে। */
+const ICEBREAKERS = [
+  'তোমার প্রিয় চায়ের দোকানের গল্প কী?',
+  'বৃষ্টি নামলে প্রথমে কী করতে ইচ্ছা করে?',
+  'ছোটবেলার কোন খেলায় তুমি সেরা ছিলে?',
+  'শেষ কোন সিনেমা দেখে হেসেছো খুব?',
+  'ক্রিকেট ম্যাচে কার ব্যাটিং দেখতে ভালো লাগে?',
+  'তোমার এলাকার সেরা খাবার কোনটা?',
+  'সকালে উঠে চা, নাকি আগে মোবাইল?',
+  'বন্ধুদের আড্ডায় তুমি কোন ভূমিকায় থাকো?',
+  'কোন গান শুনলে মন ভালো হয়ে যায়?',
+  'গ্রামে গেলে কোন জায়গাটায় আগে যাও?',
+  'শীতের পিঠা, নাকি গরম গরম সিঙ্গারা?',
+  'ঢাকার জ্যামে বসে কী ভাবো?',
+  'তোমার প্রিয় ঋতু কোনটা?',
+  'রিকশা ভ্রমণের মজার স্মৃতি আছে?',
+  'স্কুলের কোন স্যার/ম্যাডামকে এখনো মনে পড়ে?',
+  'ছুটি পেলে কোথায় ঘুরতে যাবে?',
+  'মায়ের হাতের কোন রান্না সেরা?',
+  'পোষা বিড়াল, নাকি পোষা কুকুর?',
+  'ঈদের সকালে প্রথম কাজ কী তোমার?',
+  'কোন বই পড়ে শেষ করতে পারোনি?',
+  'সন্ধ্যার আড্ডা কোথায় জমে বেশি?',
+  'তোমার শহরের কোন জিনিসটা গর্বের?',
+  'মেঘলা দিনে ঘুম, নাকি আড্ডা?',
+  'আজকের দিনের সবচেয়ে ভালো মুহূর্ত কোনটা?',
+];
 
 io.on('connection', async (socket) => {
   const grace = disconnectTimers.get(socket.id);
@@ -1113,11 +1143,31 @@ io.on('connection', async (socket) => {
     tryMatch(socket);
   });
   socket.on('stop', () => endPair(socket.id));
-  socket.on('chat', (text) => {
+  socket.on('chat', (data) => {
     if (!floodOk(socket, 'chat', 40, 10000)) return;
     const other = partner.get(socket.id);
-    const msg = String(text || '').trim().slice(0, 500);
-    if (other && msg) io.to(other).emit('chat', msg);
+    const raw = data && typeof data === 'object' ? data.text : data;
+    const msg = String(raw || '').trim().slice(0, 500);
+    const id = data && typeof data === 'object' && /^[a-z0-9_]{1,40}$/i.test(String(data.id || '')) ? String(data.id) : null;
+    if (other && msg) io.to(other).emit('chat', id ? { id, text: msg } : msg);
+  });
+  socket.on('reaction', (data) => {
+    if (!floodOk(socket, 'reaction', 30, 10000)) return;
+    const other = partner.get(socket.id);
+    if (!other || !data || typeof data !== 'object') return;
+    if (!['❤️', '😂', '👍'].includes(data.emoji)) return;
+    if (!/^[a-z0-9_]{1,40}$/i.test(String(data.msgId || ''))) return;
+    io.to(other).emit('reaction', { msgId: String(data.msgId), emoji: data.emoji });
+  });
+  socket.on('icebreaker', () => {
+    if (!floodOk(socket, 'icebreaker', 10, 60000)) return;
+    const other = partner.get(socket.id);
+    if (!other) return;
+    let q = ICEBREAKERS[Math.floor(Math.random() * ICEBREAKERS.length)];
+    if (q === socket.data.lastIce) q = ICEBREAKERS[(ICEBREAKERS.indexOf(q) + 1) % ICEBREAKERS.length];
+    socket.data.lastIce = q;
+    socket.emit('icebreaker', { q });
+    io.to(other).emit('icebreaker', { q });
   });
   socket.on('gift', (gift) => {
     /* Owner facility: no gift rate limit. Everyone else keeps 30/10s. */
