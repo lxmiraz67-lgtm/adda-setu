@@ -64,6 +64,8 @@ CREATE TABLE IF NOT EXISTS users (
   gifts_received INT NOT NULL DEFAULT 0,
   streak_count INT NOT NULL DEFAULT 0,
   streak_last_date TEXT,
+  bonus_points INT NOT NULL DEFAULT 0,
+  referred_by TEXT,
   created_at TIMESTAMPTZ DEFAULT now()
 );
 ALTER TABLE users ADD COLUMN IF NOT EXISTS total_chat_seconds INT NOT NULL DEFAULT 0;
@@ -72,6 +74,8 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS gifts_sent INT NOT NULL DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS gifts_received INT NOT NULL DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS streak_count INT NOT NULL DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS streak_last_date TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS bonus_points INT NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by TEXT;
 CREATE TABLE IF NOT EXISTS friendships (
   id TEXT PRIMARY KEY,
   requester_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -156,7 +160,7 @@ const store = {
     }
     if (u.phone && [...mem.users.values()].some((x) => x.phone === u.phone)) throw Object.assign(new Error('dup'), { code: '23505', constraint: 'phone' });
     if (u.username && [...mem.users.values()].some((x) => x.username === u.username)) throw Object.assign(new Error('dup'), { code: '23505', constraint: 'username' });
-    const row = { photo: null, bio: '', total_chat_seconds: 0, chats_count: 0, gifts_sent: 0, gifts_received: 0, streak_count: 0, streak_last_date: null, ...u };
+    const row = { photo: null, bio: '', total_chat_seconds: 0, chats_count: 0, gifts_sent: 0, gifts_received: 0, streak_count: 0, streak_last_date: null, bonus_points: 0, referred_by: null, ...u };
     mem.users.set(u.id, row);
     return row;
   },
@@ -285,10 +289,10 @@ const store = {
   },
   async leaderboard(limit = 20) {
     if (pool) {
-      const r = await pool.query('SELECT * FROM users ORDER BY total_chat_seconds DESC, chats_count DESC LIMIT $1', [limit]);
+      const r = await pool.query('SELECT * FROM users ORDER BY (total_chat_seconds/60 + chats_count*2 + gifts_received*3 + bonus_points) DESC, total_chat_seconds DESC LIMIT $1', [limit]);
       return r.rows;
     }
-    return [...mem.users.values()].sort((a, b) => (b.total_chat_seconds || 0) - (a.total_chat_seconds || 0)).slice(0, limit);
+    return [...mem.users.values()].sort((a, b) => levelOf(b).points - levelOf(a).points).slice(0, limit);
   },
   async countUsers() {
     if (pool) {
@@ -296,6 +300,30 @@ const store = {
       return r.rows[0] ? r.rows[0].n : 0;
     }
     return mem.users.size;
+  },
+  /* Referral: a brand-new account that arrived via ?ref=username gives
+     the inviter +50 points and itself +20, exactly once. Self-referral,
+     unknown names and second attempts earn nothing. Points land in
+     bonus_points, which levelOf() adds to the usual stats points. */
+  async applyReferral(newUserId, refUsername) {
+    const ref = String(refUsername || '').trim().toLowerCase().replace(/^@/, '');
+    if (!newUserId || !/^[a-z0-9_]{3,20}$/.test(ref)) return null;
+    const inviter = await store.userBy('username', ref).catch(() => null);
+    if (!inviter || inviter.id === newUserId) return null;
+    if (pool) {
+      const r = await pool.query(
+        `UPDATE users SET referred_by = $2, bonus_points = bonus_points + 20
+         WHERE id = $1 AND referred_by IS NULL RETURNING id`, [newUserId, inviter.id]);
+      if (!r.rows[0]) return null;
+      await pool.query('UPDATE users SET bonus_points = bonus_points + 50 WHERE id = $1', [inviter.id]);
+      return { from: inviter.username, bonus: 20, inviterBonus: 50 };
+    }
+    const u = mem.users.get(newUserId);
+    if (!u || u.referred_by) return null;
+    u.referred_by = inviter.id;
+    u.bonus_points = (u.bonus_points || 0) + 20;
+    inviter.bonus_points = (inviter.bonus_points || 0) + 50;
+    return { from: inviter.username, bonus: 20, inviterBonus: 50 };
   },
   async addReport(fromId, againstId, reason) {
     if (pool) await pool.query('INSERT INTO reports (id,from_id,against_id,reason) VALUES ($1,$2,$3,$4)',
@@ -397,7 +425,7 @@ function cleanAccountProfile(body, existing = {}) {
 }
 /* Never expose phone/email/password to other users. */
 function levelOf(u) {
-  const points = Math.floor((u.total_chat_seconds || 0) / 60) + (u.chats_count || 0) * 2 + (u.gifts_received || 0) * 3;
+  const points = Math.floor((u.total_chat_seconds || 0) / 60) + (u.chats_count || 0) * 2 + (u.gifts_received || 0) * 3 + (u.bonus_points || 0);
   const thresholds = [0, 10, 30, 70, 140, 250, 420, 650, 950, 1400];
   let level = 1;
   thresholds.forEach((th, i) => { if (points >= th) level = i + 1; });
@@ -414,7 +442,7 @@ function publicUser(u, extra = {}) {
     ...levelOf(u),
     stats: {
       chatSeconds: u.total_chat_seconds || 0, chats: u.chats_count || 0,
-      giftsSent: u.gifts_sent || 0, giftsReceived: u.gifts_received || 0,
+      giftsSent: u.gifts_sent || 0, giftsReceived: u.gifts_received || 0, bonusPoints: u.bonus_points || 0,
     },
     ...(own ? streakOf(u) : {}),
     ...rest,
@@ -454,6 +482,27 @@ app.get(['/', '/index.html'], (req, res) => {
    and the root copy is silently ignored, so the two copies can drift. */
 app.use(express.static(path.join(__dirname, 'public'), { index: false, maxAge: '1h' }));
 app.get('/og-image.jpg', (req, res) => res.set('Cache-Control', 'public, max-age=86400').sendFile(path.join(__dirname, 'og-image.jpg')));
+/* PWA: installable on the phone home screen. The service worker is
+   network-only (never caches), so an update can never get stuck
+   behind an old cached page. */
+app.get('/manifest.webmanifest', (req, res) => res.set('Cache-Control', 'public, max-age=86400').type('application/manifest+json').send(JSON.stringify({
+  name: 'আড্ডা সেতু', short_name: 'আড্ডা সেতু', lang: 'bn',
+  description: 'অচেনা মানুষের সঙ্গে ফ্রি ভিডিও ও টেক্সট আড্ডা। শুধু ১৮+ দের জন্য।',
+  start_url: '/', scope: '/', display: 'standalone',
+  background_color: '#120633', theme_color: '#120633',
+  categories: ['social', 'entertainment'],
+  icons: [
+    { src: '/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+    { src: '/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+    { src: '/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+  ],
+})));
+app.get('/icon-192.png', (req, res) => res.set('Cache-Control', 'public, max-age=86400').sendFile(path.join(__dirname, 'icon-192.png')));
+app.get('/icon-512.png', (req, res) => res.set('Cache-Control', 'public, max-age=86400').sendFile(path.join(__dirname, 'icon-512.png')));
+app.get('/sw.js', (req, res) => res.set('Cache-Control', 'no-cache').type('application/javascript').send(
+  "self.addEventListener('install',e=>{self.skipWaiting();});" +
+  "self.addEventListener('activate',e=>{e.waitUntil((async()=>{const ks=await caches.keys();await Promise.all(ks.map(k=>caches.delete(k)));await self.clients.claim();})());});" +
+  "self.addEventListener('fetch',e=>{e.respondWith(fetch(e.request));});"));
 app.get('/robots.txt', (req, res) => res.type('text/plain').send('User-agent: *\nAllow: /\nSitemap: https://adda-setu.onrender.com/sitemap.xml\n'));
 app.get('/sitemap.xml', (req, res) => res.type('application/xml').send('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://adda-setu.onrender.com/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url></urlset>'));
 app.get('/health', (req, res) => res.json({ ok: true, online: io.engine.clientsCount, accounts: ACCOUNTS_ON, db: dbOk }));
@@ -548,11 +597,13 @@ api.post('/auth/signup', async (req, res) => {
   const profile = cleanAccountProfile(req.body);
   if (profile.error) return res.status(400).json({ error: profile.error });
   try {
-    const user = await store.createUser({
+    let user = await store.createUser({
       id: crypto.randomUUID(), phone, password_hash: hashPassword(password), ...profile,
     });
+    const referral = await store.applyReferral(user.id, req.body.ref).catch(() => null);
+    if (referral) user = (await store.userBy('id', user.id).catch(() => null)) || user;
     setSessionCookie(req, res, user.id);
-    res.json({ user: publicUser(user, { own: true }) });
+    res.json({ user: publicUser(user, { own: true }), referral });
   } catch (e) {
     if (e.code === '23505') return res.status(409).json({ error: String(e.constraint || e.message).includes('username') ? 'username-taken' : 'phone-taken' });
     console.error(e); res.status(500).json({ error: 'server' });
@@ -698,9 +749,17 @@ async function uniqueUsername(base) {
   }
   return candidate;
 }
+function refCookie(req, res) {
+  const ref = String(req.query.ref || '').trim().toLowerCase().replace(/^@/, '');
+  if (/^[a-z0-9_]{3,20}$/.test(ref)) {
+    const secure = req.headers['x-forwarded-proto'] === 'https';
+    res.setHeader('Set-Cookie', `adda_ref=${ref}; Path=/auth; HttpOnly; SameSite=Lax; Max-Age=600${secure ? '; Secure' : ''}`);
+  }
+}
 async function oauthLogin(req, res, provider, profile) {
   const field = provider === 'google' ? 'google_id' : 'facebook_id';
   let user = await store.userBy(field, profile.id);
+  const isNew = !user;
   if (!user) {
     user = await store.createUser({
       id: crypto.randomUUID(), [field]: profile.id, email: profile.email || null,
@@ -709,12 +768,14 @@ async function oauthLogin(req, res, provider, profile) {
       age: null, avatar: '🍵', color: '#2c4f85',
     });
   }
+  if (isNew) await store.applyReferral(user.id, parseCookies(req).adda_ref).catch(() => null);
   setSessionCookie(req, res, user.id);
   res.redirect('/?signedin=1');
 }
 
 app.get('/auth/google', requireAccounts, (req, res) => {
   if (!GOOGLE_ON) return res.redirect('/?auth=soon');
+  refCookie(req, res);
   const params = new URLSearchParams({
     client_id: process.env.GOOGLE_CLIENT_ID,
     redirect_uri: baseUrl(req) + '/auth/google/callback',
@@ -745,6 +806,7 @@ app.get('/auth/google/callback', requireAccounts, async (req, res) => {
 
 app.get('/auth/facebook', requireAccounts, (req, res) => {
   if (!FACEBOOK_ON) return res.redirect('/?auth=soon');
+  refCookie(req, res);
   const params = new URLSearchParams({
     client_id: process.env.FACEBOOK_APP_ID,
     redirect_uri: baseUrl(req) + '/auth/facebook/callback',
