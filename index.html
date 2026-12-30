@@ -1828,9 +1828,20 @@
     .levelup-card,.levelup-emoji{animation:none !important}
     .levelup-confetti{display:none}
     .levelup-overlay{transition:none}}
+  /* --- connection banner + search wait (2026-12-31) --- */
+  .conn-banner{position:fixed;z-index:65;top:calc(66px + env(safe-area-inset-top));left:50%;transform:translate(-50%,-14px);
+    max-width:92vw;padding:10px 18px;border-radius:999px;font-size:14px;font-weight:800;text-align:center;color:#fff;
+    background:linear-gradient(145deg,#b45309,#92400e);border:2px solid rgba(255,255,255,.75);
+    box-shadow:0 14px 36px rgba(0,0,0,.45);opacity:0;pointer-events:none;transition:.28s ease}
+  .conn-banner.show{opacity:1;transform:translate(-50%,0)}
+  .conn-banner.ok{background:linear-gradient(145deg,#059669,#047857)}
+  .search-wait{display:inline-flex;align-items:center;gap:7px;padding:8px 16px;border-radius:999px;font-size:13.5px;font-weight:800;
+    color:var(--ink);background:rgba(255,253,248,.9);border:2px solid #fff;box-shadow:var(--clay-sm);max-width:92vw}
+  @media (prefers-reduced-motion:reduce){.conn-banner{transition:none}}
 </style>
 </head>
 <body>
+<div class="conn-banner" id="connBanner" role="status" aria-live="polite"></div>
 
 <section class="screen" id="screen-home" data-i18n-aria="homeAria" aria-label="আড্ডা সেতুর হোম">
   <div class="bg-fallback" id="homeFallback"></div><div class="particles" data-particles></div>
@@ -1910,6 +1921,7 @@
     <div>
       <div class="search-title" data-i18n="searchTitle">সঙ্গী খুঁজছি…</div>
       <p class="search-sub" id="searchSub"></p>
+      <div class="search-wait" id="searchWait" role="status" aria-live="polite">⏳ ০:০০</div>
     </div>
     <div class="topic-card">
       <div class="tt" data-i18n="topicHead">💡 আড্ডার বিষয়</div>
@@ -2573,8 +2585,60 @@ function show(screen){
   $('bottomNav').classList.toggle('hidden',!navOn);
   document.querySelectorAll('#bottomNav button').forEach(b=>b.classList.toggle('sel',b.dataset.nav===screen));
   if(screen!=='home') hideCreatorCard(false);
+  if(screen==='search') startSearchWait(); else stopSearchWait();
   paintPreview();
 }
+/* conn-wait:start
+   Professional chat apps keep a slim connection-status banner instead of
+   a toast that vanishes, and the waiting screen says what stage the
+   search is in. Own wording/design; guest mode untouched (client only).
+   Search stages match the server: preferred match first, widened after
+   about 6 seconds, then it simply waits for someone to arrive. */
+let connWasUp=false, connWasDown=false, connBannerTimer=null;
+function connBannerText(kind){
+  if(kind==='lost') return t('disconnected');
+  if(lang==='en') return kind==='back' ? '✅ Back online — connection restored' : '📴 You are offline — check your internet';
+  return kind==='back' ? '✅ আবার যুক্ত হয়েছো — সংযোগ ফিরেছে' : '📴 তুমি offline আছো — internet দেখো';
+}
+function showConnBanner(kind){
+  const el=$('connBanner'); if(!el) return;
+  el.textContent=connBannerText(kind);
+  el.className='conn-banner show'+(kind==='back'?' ok':'');
+  clearTimeout(connBannerTimer);
+  if(kind==='back') connBannerTimer=setTimeout(()=>el.classList.remove('show'),2600);
+}
+socket.on('connect',()=>{
+  if(connWasDown) showConnBanner('back');
+  connWasUp=true; connWasDown=false;
+});
+socket.on('disconnect',()=>{
+  if(!connWasUp) return;
+  connWasDown=true; showConnBanner('lost');
+});
+window.addEventListener('offline',()=>{ connWasDown=true; showConnBanner('offline'); });
+window.addEventListener('online',()=>{ if(socket.connected){ if(connWasDown) showConnBanner('back'); connWasDown=false; } else showConnBanner('lost'); });
+let searchWaitInt=null, searchWaitStart=0;
+function searchWaitStage(sec){ return sec<6 ? 0 : (sec<30 ? 1 : 2); }
+function searchWaitText(sec){
+  const stage=searchWaitStage(sec);
+  const mm=Math.floor(sec/60), ss=String(sec%60).padStart(2,'0');
+  const clock=(lang==='bn'?bn(mm):mm)+':'+(lang==='bn'?bn(ss):ss);
+  const msg=lang==='en'
+    ? ['looking for a partner you prefer…','search widened — first available partner will join','few people right now — invite a friend or wait a little'][stage]
+    : ['পছন্দমতো সঙ্গী খুঁজছি…','খোঁজ বড় করেছি — কেউ এলেই মিলিয়ে দেব','এখন মানুষ কম — বন্ধুকে ডাকো, নয়তো আরেকটু অপেক্ষা করো'][stage];
+  return '⏳ '+clock+' · '+msg;
+}
+function paintSearchWait(){
+  const el=$('searchWait'); if(!el) return;
+  el.textContent=searchWaitText(Math.max(0,Math.floor((Date.now()-searchWaitStart)/1000)));
+}
+function startSearchWait(){
+  searchWaitStart=Date.now(); paintSearchWait();
+  if(searchWaitInt) clearInterval(searchWaitInt);
+  searchWaitInt=setInterval(paintSearchWait,1000);
+}
+function stopSearchWait(){ if(searchWaitInt){ clearInterval(searchWaitInt); searchWaitInt=null; } }
+/* conn-wait:end */
 let msgSeq=0;
 function addMsg(text,who,id){
   const d=document.createElement('div'); d.className='msg '+who; d.textContent=text;
@@ -2847,7 +2911,7 @@ socket.on('session',({recovered}={})=>{
     socket.emit('join',joinPayload);
   }
 });
-socket.on('disconnect',()=>toast(t('disconnected')));
+/* disconnect is shown by the connection banner above, not a toast */
 
 $('startBtn').onclick=async()=>{
   const p=profileFromForm();
