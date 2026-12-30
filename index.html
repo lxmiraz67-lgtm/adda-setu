@@ -2633,8 +2633,12 @@ function paintSearchWait(){
   el.textContent=searchWaitText(Math.max(0,Math.floor((Date.now()-searchWaitStart)/1000)));
 }
 function startSearchWait(){
+  /* The server re-emits 'waiting' when it widens the search (~6s) and
+     when others join/leave; show('search') then runs again. Keep the
+     original start so the elapsed clock does not reset to 0:00. A fresh
+     search always passes through chat/home first, which stops the timer. */
+  if(searchWaitInt){ paintSearchWait(); return; }
   searchWaitStart=Date.now(); paintSearchWait();
-  if(searchWaitInt) clearInterval(searchWaitInt);
   searchWaitInt=setInterval(paintSearchWait,1000);
 }
 function stopSearchWait(){ if(searchWaitInt){ clearInterval(searchWaitInt); searchWaitInt=null; } }
