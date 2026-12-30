@@ -2588,6 +2588,25 @@ function addSysMsg(text){
   const d=document.createElement('div'); d.className='msg sys'; d.textContent=text;
   $('msgs').appendChild(d); $('msgs').scrollTop=$('msgs').scrollHeight;
 }
+/* Safety nudge (2026-12-30): if the partner asks for a phone number,
+   social ID, money, OTP, address or a personal photo, show a private
+   reminder only on this screen. The chat is not blocked or reported,
+   and nothing is sent anywhere. At most once every 2 minutes, and
+   reset for each new partner. */
+let safetyNudgeAt=0;
+function maybeSafetyNudge(text){
+  if(!text||Date.now()-safetyNudgeAt<120000) return;
+  const s=String(text).toLowerCase();
+  const compact=s.replace(/[\s\-()]/g,'');
+  const hasPhone=/(?:\+?880|0)1[3-9]\d{8}/.test(compact);
+  const topic=/(নম্বর|number|whatsapp|হোয়াটসঅ্যাপ|facebook|fb id|instagram|insta|বিকাশ|bkash|নগদ|nagad|টাকা|taka|money|otp|ওটিপি|verification code|ছবি|photo|pic\b|ঠিকানা|address)/.test(s);
+  const ask=/(দাও|দিন|দে\b|পাঠাও|পাঠা|dao|daw|den\b|pathao|send|share|give|please|plz|কত|koto|lagbe|লাগবে|চাই|chai\b|drop)/.test(s);
+  if(!hasPhone&&!(topic&&ask)) return;
+  safetyNudgeAt=Date.now();
+  addSysMsg(lang==='en'
+    ? '🛡️ Stay safe: you never have to share your number, OTP, money or personal photos. If it feels wrong, use Report/Block from the menu.'
+    : '🛡️ সাবধানে থেকো: নিজের নম্বর, OTP, টাকা বা ব্যক্তিগত ছবি দিতেই হবে না। অস্বস্তি লাগলে মেনু থেকে Report/Block করো।');
+}
 function paintReaction(mid,emoji,fromMe){
   const d=document.querySelector('.msg[data-mid="'+mid+'"]'); if(!d) return;
   let b=d.querySelector('.react-badge');
@@ -2730,7 +2749,7 @@ socket.on('waiting',()=>{
   paintTopics(); show('search');
 });
 socket.on('matched',async({profile,initiator,startedAt})=>{
-  matched=true; searching=false; partnerProfile=profile||{}; pendingSignals=[];
+  matched=true; searching=false; partnerProfile=profile||{}; pendingSignals=[]; safetyNudgeAt=0;
   $('msgs').innerHTML=''; $('typing').textContent=''; $('menu').classList.add('hidden');
   const p=partnerProfile;
   setAvatarEl($('partnerAvatar'),p);
@@ -2778,7 +2797,7 @@ socket.on('matched',async({profile,initiator,startedAt})=>{
   await ensureCamera();
   try{ await startPeer(initiator); }catch(e){ toast(t('videoStartFail')); }
 });
-socket.on('chat',m=>{ $('typing').textContent=''; if(m&&typeof m==='object') addMsg(m.text,'them',m.id); else addMsg(m,'them'); });
+socket.on('chat',m=>{ $('typing').textContent=''; const txt=(m&&typeof m==='object')?m.text:m; if(m&&typeof m==='object') addMsg(m.text,'them',m.id); else addMsg(m,'them'); maybeSafetyNudge(txt); });
 socket.on('reaction',r=>{ if(r&&r.msgId&&r.emoji) paintReaction(r.msgId,r.emoji,false); });
 socket.on('icebreaker',d=>{ if(d&&d.q) addSysMsg('🎲 '+d.q); });
 let typingClear;
@@ -3979,7 +3998,10 @@ function addGroupMsg(profile, text, image, mine){
   $('groupMsgs').appendChild(d);
   $('groupPage').scrollTop = $('groupPage').scrollHeight;
 }
-function addSysMsg(text){
+/* Named differently from the 1:1 chat addSysMsg above: a second
+   declaration with the same name would override it for the whole
+   page and send icebreaker/safety messages to the group screen. */
+function addGroupSysMsg(text){
   const d = document.createElement('div');
   d.className = 'sys-msg'; d.textContent = text;
   $('groupMsgs').appendChild(d);
@@ -4079,7 +4101,7 @@ socket.on('group-joined', async ({ room, members }) => {
 socket.on('group-member-joined', async ({ id, profile }) => {
   groupMembers.set(id, profile);
   paintMembers();
-  addSysMsg((profile.name || '') + ' ' + t('groupJoinedRoom'));
+  addGroupSysMsg((profile.name || '') + ' ' + t('groupJoinedRoom'));
   try { await makeGroupPeer(id, false); } catch(e){}
 });
 socket.on('group-member-left', ({ id }) => {
@@ -4087,7 +4109,7 @@ socket.on('group-member-left', ({ id }) => {
   groupMembers.delete(id);
   closeGroupPeer(id);
   paintMembers();
-  if (profile) addSysMsg((profile.name || '') + ' ' + t('groupLeftRoom'));
+  if (profile) addGroupSysMsg((profile.name || '') + ' ' + t('groupLeftRoom'));
 });
 socket.on('group-chat', ({ id, text }) => addGroupMsg(groupMembers.get(id), text, null, false));
 socket.on('group-image', ({ id, image }) => addGroupMsg(groupMembers.get(id), null, image, false));
