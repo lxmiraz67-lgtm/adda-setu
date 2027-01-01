@@ -194,6 +194,10 @@
   .chat-topic .tx { flex:1; font-size:14.5px; font-weight:700; line-height:1.45; }
   .chat-topic button { flex:none; font-size:13px; font-weight:900; padding:8px 13px; border-radius:999px; background:#f59e0b; color:#3a2703; }
   .chat-topic .x { background:none; color:#c9d6ec; font-size:16px; padding:4px 6px; }
+  .quick-row { display:flex; gap:7px; overflow-x:auto; padding:2px 1px; scrollbar-width:none; -webkit-overflow-scrolling:touch; }
+  .quick-row::-webkit-scrollbar { display:none; }
+  .quick-chip { flex:none; font-family:inherit; font-size:13.5px; font-weight:800; padding:8px 13px; border-radius:999px; color:#fff; background:rgba(59,42,99,.55); border:1.5px solid rgba(255,255,255,.45); backdrop-filter:blur(8px); cursor:pointer; }
+  .quick-chip:active { transform:scale(.94); }
   .controls { display:flex; align-items:center; justify-content:center; gap:14px; }
   .ctl { width:56px; height:56px; flex:none; border-radius:50%; font-size:23px; display:grid; place-items:center; background:rgba(13,30,58,.72); border:1.5px solid rgba(255,255,255,.35); backdrop-filter:blur(10px); }
   .ctl.off { background:rgba(185,28,28,.85); border-color:#fca5a5; }
@@ -2011,6 +2015,7 @@
       <button class="next-btn" id="nextBtn" data-i18n-aria="nextAria" aria-label="পরের জনের কাছে যাও">⏭️</button>
       <button class="ctl stop-btn" id="stopBtn" data-i18n-aria="stopAria" aria-label="আড্ডা থামাও">⏹️</button>
     </div>
+    <div class="quick-row" id="quickRow" role="group" aria-label="এক চাপে ছোট উত্তর পাঠাও"></div>
     <form class="input-row" id="chatForm">
       <button class="send-btn" type="button" id="chatImageBtn" data-i18n-aria="sendImage" aria-label="ছবি পাঠাও" style="background:rgba(13,30,58,.85);color:#fff;border:1.5px solid rgba(255,255,255,.35)">📷</button>
       <input type="file" id="chatImageInput" accept="image/*" class="hidden">
@@ -2993,6 +2998,38 @@ $('reportSendBtn').onclick=()=>{
 $('blockBtn').onclick=()=>{ stopChatTimer(); scheduleRefreshMeLevel(); $('menu').classList.add('hidden'); matched=false; closePeer(); $('introCard').classList.add('hidden'); show('search'); socket.emit('block'); toast(t('blocked')); };
 $('topicSendBtn').onclick=()=>{ if(!matched) return; const t=dailyTopicMode?('☕ আজকের বিষয়: '+dailyTopicToday()):currentTopic(); const mid='m'+Date.now().toString(36)+'_'+(++msgSeq); socket.emit('chat',{id:mid,text:t}); addMsg(t,'me',mid); };
 $('iceBtn').onclick=()=>{ if(matched) socket.emit('icebreaker'); };
+/* quick-reply:start — one-tap short replies for shy starters; own wording,
+   own pink-purple style. Sends through the same 'chat' path as typing. */
+const QUICK_REPLIES={
+  bn:{aria:'এক চাপে ছোট উত্তর পাঠাও',items:['👋 হ্যালো!','😄 হা হা!','🤔 তারপর?','☕ চা চলবে?','🎵 গান শোনো?','👍 ঠিক আছে']},
+  en:{aria:'Send a short reply in one tap',items:['👋 Hello!','😄 Haha!','🤔 Then what?','☕ Tea?','🎵 Like music?','👍 Okay']},
+  hi:{aria:'एक टैप में छोटा जवाब भेजो',items:['👋 नमस्ते!','😄 हा हा!','🤔 फिर क्या?','☕ चाय चलेगी?','🎵 गाना पसंद है?','👍 ठीक है']},
+  ur:{aria:'ایک ٹیپ میں چھوٹا جواب بھیجو',items:['👋 السلام علیکم!','😄 ہا ہا!','🤔 پھر کیا؟','☕ چائے چلے گی؟','🎵 گانا پسند ہے؟','👍 ٹھیک ہے']},
+  ar:{aria:'أرسل ردا قصيرا بنقرة واحدة',items:['👋 مرحبا!','😄 ههه!','🤔 ثم ماذا؟','☕ شاي؟','🎵 تحب الموسيقى؟','👍 حسنا']},
+  es:{aria:'Envía una respuesta corta con un toque',items:['👋 ¡Hola!','😄 ¡Jaja!','🤔 ¿Y luego?','☕ ¿Un té?','🎵 ¿Te gusta la música?','👍 Vale']},
+  fr:{aria:'Envoie une réponse courte en un toucher',items:['👋 Salut !','😄 Haha !','🤔 Et ensuite ?','☕ Un thé ?','🎵 Tu aimes la musique ?',"👍 D'accord"]},
+  id:{aria:'Kirim balasan singkat sekali ketuk',items:['👋 Halo!','😄 Haha!','🤔 Lalu apa?','☕ Mau teh?','🎵 Suka musik?','👍 Oke']},
+  tr:{aria:'Tek dokunuşla kısa cevap gönder',items:['👋 Merhaba!','😄 Haha!','🤔 Sonra ne?','☕ Çay içer misin?','🎵 Müzik sever misin?','👍 Tamam']}
+};
+let lastQuickAt=0;
+function paintQuickReplies(){
+  const row=$('quickRow'); if(!row) return;
+  const pack=QUICK_REPLIES[lang]||QUICK_REPLIES.bn;
+  row.setAttribute('aria-label',pack.aria);
+  row.innerHTML='';
+  pack.items.forEach(txt=>{
+    const b=document.createElement('button');
+    b.type='button'; b.className='quick-chip'; b.textContent=txt;
+    b.onclick=()=>{
+      if(!matched){ toast(t('partnerLeft')); return; }
+      const now=Date.now(); if(now-lastQuickAt<800) return; lastQuickAt=now;
+      const mid='m'+Date.now().toString(36)+'_'+(++msgSeq);
+      socket.emit('chat',{id:mid,text:txt}); addMsg(txt,'me',mid);
+    };
+    row.appendChild(b);
+  });
+}
+/* quick-reply:end */
 $('topicNextBtn').onclick=()=>{ topicIdx++; paintTopics(); };
 $('topicCloseBtn').onclick=()=>$('chatTopic').classList.add('hidden');
 $('topicMenuBtn').onclick=()=>{ $('menu').classList.add('hidden'); topicIdx++; paintTopics(); $('chatTopic').classList.remove('hidden'); };
@@ -3073,7 +3110,7 @@ function applyLang(code){
   $('pip').dataset.you=t('you');
   document.querySelectorAll('#avatars button').forEach((b,i)=>b.setAttribute('aria-label',t('avatarAria')+' '+avatarList[i]));
   document.querySelectorAll('#colors button').forEach((b,i)=>b.setAttribute('aria-label',t('colorAria')+' '+colorList[i]));
-  paintRemote(); paintCatButtons(); paintChip(); paintTopics(); paintControls(); paintOnline(); paintCreator(); paintAuthUI(); paintAuthSheet(); renderFriends(); renderProfileScreen(); paintDaily(); paintStreak(); paintNotifBtn(); loadLeaderboard(); paintMoodButtons(); renderRooms(); paintGroupVoice();
+  paintRemote(); paintCatButtons(); paintChip(); paintTopics(); paintControls(); paintOnline(); paintCreator(); paintAuthUI(); paintAuthSheet(); renderFriends(); renderProfileScreen(); paintDaily(); paintStreak(); paintNotifBtn(); loadLeaderboard(); paintMoodButtons(); renderRooms(); paintGroupVoice(); paintQuickReplies();
   if(searching) paintSearchSub();
 }
 let creatorTimer=null;
